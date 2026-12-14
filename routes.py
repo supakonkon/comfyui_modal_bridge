@@ -581,6 +581,21 @@ def _extract_input_image_names(prompt: dict) -> list[str]:
     return names
 
 
+def _prepare_danbooru_history(prompt: dict):
+    """Use the registered Danbooru node's archive API on the NAS, not the worker."""
+    if not any(isinstance(n, dict) and n.get("class_type") == "DanbooruBrowser"
+               for n in prompt.values()):
+        return None, [], []
+    import nodes
+    node = nodes.NODE_CLASS_MAPPINGS.get("DanbooruBrowser")
+    prepare = getattr(node, "prepare_history", None)
+    if prepare is None:
+        # Remain compatible with installations of the unmodified upstream plugin.
+        return None, [], []
+    pids, files = prepare(prompt)
+    return node, pids, files
+
+
 def _read_input_as_b64(name: str) -> dict:
     """读 input/<name>,返回 Modal 期望的 {name, image (data uri)} 格式。
 
@@ -1465,7 +1480,9 @@ def _setup_routes():
             print(f"[modal_bridge] GPU 路由: {gpu_class}  ({gpu_reason})")
 
         try:
-            image_names = _extract_input_image_names(prompt)
+            archive_node, archive_pids, archive_files = await asyncio.to_thread(
+                _prepare_danbooru_history, prompt)
+            image_names = list(dict.fromkeys(_extract_input_image_names(prompt) + archive_files))
             # 读盘 + base64 放线程里:参考视频动辄几十 MB,在事件循环里做会冻结整个 ComfyUI
             input_images = await asyncio.to_thread(
                 lambda: [_read_input_as_b64(n) for n in image_names])
@@ -1523,6 +1540,12 @@ def _setup_routes():
 
         job_id = submit_result.get("id")
         gpu = submit_result.get("gpu") or tier
+        if archive_node is not None and archive_pids and job_id:
+            try:
+                await asyncio.to_thread(archive_node.record_history, archive_pids, "modal:" + str(job_id))
+            except Exception as exc:
+                # The job is already accepted. Never turn this into a false submit failure.
+                print(f"[modal_bridge] Danbooru history record failed for {job_id}: {exc}")
         print(f"[modal_bridge] submitted job {job_id} (needs_gpu={needs_gpu}, gpu={gpu}, refs={len(input_images)})")
         return web.json_response({
             "ok": True,

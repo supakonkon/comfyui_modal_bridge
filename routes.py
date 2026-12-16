@@ -1066,6 +1066,7 @@ async def _auto_redeploy_for_local_reqs(resp: web.StreamResponse) -> int:
     needs_redeploy = target_hash != deployed_hash and bool(reqs or deployed_hash)
     if not needs_redeploy:
         return 0
+    _NAS_HEALTH_SNAPSHOT.clear()
     await _emit(resp, f"== 私有节点依赖已变化({len(reqs)} 条),自动重新部署 ==\n")
     # 同 /deploy:这里也拿本机清单当全局清单部署,先并回云端独有的节点。
     node_sync.ensure_baked_file()
@@ -1592,6 +1593,7 @@ def _setup_routes():
                 print(f"[modal_bridge] 本地节点指纹计算跳过: {e}")
 
         transport = "http-inline"
+        identity_verified = False
         try:
             ready = _nas_transport_ready(cfg)
             if ready:
@@ -1599,6 +1601,7 @@ def _setup_routes():
                 if input_images:
                     stage_started = time.monotonic()
                     await asyncio.to_thread(nas_transport.sdk_identity, cfg)
+                    identity_verified = True
                     input_images = await asyncio.to_thread(
                         nas_transport.stage_inputs, cfg, caller_job_id, input_images)
                     transport = "http-volume"
@@ -1611,7 +1614,8 @@ def _setup_routes():
                 transport = "sdk-direct"
                 submit_result = await asyncio.to_thread(
                     nas_transport.submit_sdk, cfg, prompt, caller_job_id,
-                    input_images or None, needs_gpu, gpu_class, local_digests or None)
+                    input_images or None, needs_gpu, gpu_class, local_digests or None,
+                    identity_verified=identity_verified)
             else:
                 async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
                     submit_result = await modal_client.submit_job(
@@ -2412,6 +2416,7 @@ def _setup_routes():
                 if rc != 0:
                     return rc
 
+                _NAS_HEALTH_SNAPSHOT.clear()
                 rc = await _run_streamed(resp, node_sync.deploy_command(), cwd=cwd,
                                          env=node_sync.deploy_env(cfg))
                 if rc == 0:

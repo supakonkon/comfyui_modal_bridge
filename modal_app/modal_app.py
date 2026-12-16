@@ -959,7 +959,7 @@ def _worker_run(workflow: dict, job_id: str, input_images: list | None = None,
         # 导致每个 job 都得重新从 Volume 加载 flux2(~163s),彻底毁掉 warm 复用。
         # 正确策略:正常直接跑(模型在显存,秒级);只有验证失败(模型不在列表)时,queue_workflow
         # 内部才按需 free→reload→重试(只有删 Volume/缺模型的极端场景才付这个代价)。
-        from _comfy_ws import run_workflow
+        from _comfy_ws import run_workflow, staged_input_path
 
         # 进度上报:ComfyUI 每步推一次 → 算 s/it 写进 job_state.progress,poll 全量透传到前端。
         # 前端据此做「投影式慢速预警」(按当前速度是否会撞 worker 超时),替代老的
@@ -1006,8 +1006,7 @@ def _worker_run(workflow: dict, job_id: str, input_images: list | None = None,
         # aigc-r2:只「发现」产物不读进内存(materialize=False),下面流式直传 R2。
         if input_images:
             staged = [im for im in input_images if isinstance(im, dict) and "volume_path" in im]
-            if staged and any(not (Path("/comfy-volume") / str(im["volume_path"])).is_file()
-                              for im in staged):
+            if staged and any(not staged_input_path(im, job_id).is_file() for im in staged):
                 models_vol.reload()
         result = run_workflow(workflow=workflow, job_id=job_id, input_images=input_images,
                               materialize=(mode != "aigc-r2"), on_progress=_on_progress)

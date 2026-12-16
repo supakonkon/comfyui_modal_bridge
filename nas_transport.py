@@ -35,7 +35,7 @@ def sdk_identity(cfg):
     modal_volume.apply_token(cfg)
     expected = modal_client._endpoint(cfg["modal_endpoint_base"], "health")
     actual = modal.Function.from_name(cfg["modal_app_name"], "health_endpoint").get_web_url()
-    if actual != expected:
+    if not isinstance(actual, str) or actual.rstrip("/") != expected:
         raise RuntimeError("Modal SDK app identity does not match configured endpoint")
 
 
@@ -52,12 +52,14 @@ def select_worker(cfg, needs_gpu, gpu_class):
     return "ComfyWorker", primary, "40g"
 
 
-def submit_sdk(cfg, workflow, job_id, input_images, needs_gpu, gpu_class, local_nodes):
+def submit_sdk(cfg, workflow, job_id, input_images, needs_gpu, gpu_class, local_nodes,
+               *, identity_verified=False):
     """Use the same atomic reservation as /run. No retry/fallback after reservation."""
     import modal
     if not contract.is_safe_job_id(job_id):
         raise ValueError("Invalid SDK job ID")
-    sdk_identity(cfg)
+    if not identity_verified:
+        sdk_identity(cfg)
     app = cfg["modal_app_name"]
     worker_name, gpu, tier = select_worker(cfg, needs_gpu, gpu_class)
     worker = modal.Cls.from_name(app, worker_name)()

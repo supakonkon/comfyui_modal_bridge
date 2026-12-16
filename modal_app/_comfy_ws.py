@@ -184,6 +184,22 @@ def _interrupted_text(d: dict) -> str:
             f"产物不完整,不算成功")
 
 
+def staged_input_path(image: dict, job_id: str | None, root=Path("/comfy-volume")) -> Path:
+    digest = image.get("sha256")
+    if (not isinstance(job_id, str) or ".." in job_id
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", job_id)
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+        raise ValueError("Invalid input asset job ID or digest")
+    expected = f"_outputs/{job_id}/_inputs/{digest}"
+    if image.get("volume_path") != expected:
+        raise ValueError("Input asset outside job scope")
+    root = root.resolve()
+    src = root / expected
+    if src.resolve() != src:
+        raise ValueError("Input asset must not resolve through symlinks")
+    return src
+
+
 def upload_images(images: list[dict], job_id: str | None = None) -> dict:
     """把 base64 input images 上传到 ComfyUI(image-to-image 用)"""
     if not images:
@@ -205,20 +221,9 @@ def upload_images(images: list[dict], job_id: str | None = None) -> dict:
             if not isinstance(name, str) or not name:
                 raise ValueError("Input asset name required")
             if "volume_path" in image:
-                digest = image.get("sha256")
-                if (not isinstance(job_id, str) or ".." in job_id
-                        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", job_id)
-                        or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
-                    raise ValueError("Invalid input asset job ID or digest")
-                expected = f"_outputs/{job_id}/_inputs/{digest}"
-                if image["volume_path"] != expected:
-                    raise ValueError("Input asset outside job scope")
-                root = Path("/comfy-volume").resolve()
-                src = (root / expected).resolve()
-                if not src.is_relative_to(root):
-                    raise ValueError("Input asset outside mounted Volume")
+                src = staged_input_path(image, job_id)
                 blob = src.read_bytes()
-                if hashlib.sha256(blob).hexdigest() != digest:
+                if hashlib.sha256(blob).hexdigest() != image["sha256"]:
                     raise ValueError("Input asset digest mismatch")
             else:
                 if not isinstance(data_uri, str) or not data_uri:

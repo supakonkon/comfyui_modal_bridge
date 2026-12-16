@@ -14,6 +14,7 @@ import secrets
 import subprocess
 import time
 import traceback
+import uuid
 from pathlib import Path
 
 import aiohttp
@@ -26,6 +27,7 @@ from . import local_nodes
 from . import modal_client
 from . import modal_volume
 from . import model_deps
+from . import nas_transport
 from . import node_sync
 from . import workflow_check
 from .result_receipts import RECEIPT_MAX_AGE_S, ResultReceipts
@@ -784,8 +786,67 @@ _LAST_HEALTH: dict = {"healthy": None, "checked_at": None, "endpoint": None}
 _LAST_HEALTH_MAX_AGE_S = 600
 
 
+# NAS-local cache of authenticated, successful cloud manifests only.
+_NAS_HEALTH_SNAPSHOT = {}
+_NAS_HEALTH_TTL_S = 300
+
+
+def _nas_health_key(cfg):
+    return (cfg.get("modal_endpoint_base"), hashlib.sha256(
+        str(cfg.get("bridge_api_key") or "").encode()).hexdigest(),
+        node_sync.plugin_version(), cfg.get("default_gpu"), cfg.get("cheap_gpu"),
+        cfg.get("top_gpu"), cfg.get("modal_volume_name"), cfg.get("modal_app_name"))
+
+
+def _nas_health_get(cfg):
+    if not cfg.get("nas_fast_path") or _DEPLOY_LOCK.locked():
+        return None
+    item = _NAS_HEALTH_SNAPSHOT.get(_nas_health_key(cfg))
+    if item and time.monotonic() - item[0] <= _NAS_HEALTH_TTL_S:
+        return item[1]
+    return None
+
+
+def _nas_health_store(cfg, info):
+    if not cfg.get("nas_fast_path") or not isinstance(info, dict):
+        return
+    if info.get("healthy") is not True or not isinstance(info.get("custom_nodes"), list):
+        return
+    _NAS_HEALTH_SNAPSHOT.clear()
+    _NAS_HEALTH_SNAPSHOT[_nas_health_key(cfg)] = (time.monotonic(), info)
+
+
+def _nas_transport_ready(cfg):
+    info = _nas_health_get(cfg)
+    if not info or info.get("deployed_version") != node_sync.plugin_version():
+        return False
+    primary = cfg.get("default_gpu") or "H100"
+    cheap = cfg.get("cheap_gpu") or "L40S"
+    top = cfg.get("top_gpu") or "B200"
+    return (info.get("app") == cfg.get("modal_app_name")
+            and info.get("volume") == cfg.get("modal_volume_name")
+            and info.get("deployed_gpu") == primary
+            and info.get("deployed_cheap_gpu") == (cheap if cheap != primary else None)
+            and info.get("deployed_top_gpu") == (top if top != primary else None))
+
+
+def _perf_route(name):
+    def decorate(handler):
+        @functools.wraps(handler)
+        async def wrapped(request):
+            t0 = time.monotonic()
+            try:
+                return await handler(request)
+            finally:
+                print(f"[modal_bridge] perf stage={name} seconds={time.monotonic()-t0:.3f}")
+        return wrapped
+    return decorate
+
+
 def _record_health(endpoint, healthy: bool) -> None:
     _LAST_HEALTH.update(healthy=bool(healthy), checked_at=time.time(), endpoint=endpoint or "")
+    if not healthy:
+        _NAS_HEALTH_SNAPSHOT.clear()
 
 
 def _cached_health(endpoint) -> dict:
@@ -1079,12 +1140,20 @@ def _deploy_name_errors(workspace: str, app_name: str) -> list[str]:
     return errs
 
 
-async def _fetch_cloud_node_info(cfg: dict) -> tuple[dict | None, str]:
+async def _fetch_cloud_node_info(cfg: dict, *, allow_cached=False) -> tuple[dict | None, str]:
     """读云端 /health 报的节点清单 → (info, "");读不到 → (None, 原因)。原因会原样给前端看
     (cloud_unchecked),所以要是一句能看懂的话,不能是空串。"""
+    if allow_cached:
+        cached = _nas_health_get(cfg)
+        if cached is not None:
+            return cached, ""
     try:
         async with aiohttp.ClientSession() as session:
-            info = await modal_client.list_nodes(session, cfg)
+            if allow_cached and cfg.get("nas_fast_path"):
+                info = await modal_client.health(session, cfg)
+                _nas_health_store(cfg, info)
+            else:
+                info = await modal_client.list_nodes(session, cfg)
     except Exception as e:
         return None, (str(e) or type(e).__name__)
     if not (isinstance(info, dict) and isinstance(info.get("custom_nodes"), list)):
@@ -1098,6 +1167,7 @@ async def _deploy_locked(resp: web.StreamResponse, body: dict, token_id: str,
     # R8:锁内重读(2026-10-05 深度 review)。以前用的是拿锁前读的 cfg:排队期间另一次部署 /
     # 节点同步写回的 key、清单指纹、档位,会被这次部署的收尾当成「部署开始时的值」做三方合并。
     # 缺省值优先沿用已有 config(重新部署时不重置用户之前的选择)
+    _NAS_HEALTH_SNAPSHOT.clear()
     cfg = cfg_mod.load_config()
     app_name = (body.get("app_name") or cfg.get("modal_app_name") or "comfyui-bridge").strip()
     _name_errs = _deploy_name_errors(workspace, app_name)
@@ -1368,6 +1438,7 @@ async def _deploy_verify(resp: web.StreamResponse, cfg: dict, endpoint_base: str
             async with aiohttp.ClientSession() as s:
                 h = await modal_client.health(s, cfg)
             _record_health(endpoint_base, isinstance(h, dict) and h.get("healthy"))
+            _nas_health_store(cfg, h)
             await _emit(resp, f"== ✓ /health: {h} ==\n")
             _not_found = None
             break
@@ -1428,12 +1499,14 @@ def _setup_routes():
         except ValueError as e:
             return web.json_response({"error": str(e)}, status=400)
         cfg_mod.save_config(cur)
+        _NAS_HEALTH_SNAPSHOT.clear()
         return web.json_response(contract.public_config(cur))  # 与 GET /config 同一份脱敏
 
     # -------- 异步提交(返回 job_id,不阻塞)--------
     @routes.post("/modal_bridge/submit")
     @_tag_submit_origin
     @_admin_only
+    @_perf_route("submit")
     async def _submit(request: web.Request):
         body = await _json_object(request)
         prompt = body.get("prompt")
@@ -1448,6 +1521,7 @@ def _setup_routes():
                                                f"≤64 位,不含 ..):{str(caller_job_id)[:80]!r}"}, status=400)
 
         cfg = cfg_mod.load_config()
+        submit_started = time.monotonic()
         tier = (_opt_str(body, "tier") or "40g").lower()
         # 是否需要 GPU。三条判据,任一成立就给 GPU:
         #   1) 用户**显式选了档位**(非 auto)—— 那是明确表达"我要这张卡",不该再被
@@ -1517,16 +1591,38 @@ def _setup_routes():
             except Exception as e:
                 print(f"[modal_bridge] 本地节点指纹计算跳过: {e}")
 
+        transport = "http-inline"
         try:
+            ready = _nas_transport_ready(cfg)
+            if ready:
+                caller_job_id = caller_job_id or uuid.uuid4().hex
+                if input_images:
+                    stage_started = time.monotonic()
+                    await asyncio.to_thread(nas_transport.sdk_identity, cfg)
+                    input_images = await asyncio.to_thread(
+                        nas_transport.stage_inputs, cfg, caller_job_id, input_images)
+                    transport = "http-volume"
+                    print(f"[modal_bridge] perf job={caller_job_id} stage=input_stage "
+                          f"seconds={time.monotonic()-stage_started:.3f} refs={len(input_images)}")
             # ClientTimeout 是**每个请求**的上限(submit_job 自己也给每次 POST 传 60s),不是整个
             # 提交的上限:submit_job 的多次重试 + 退避(最坏几分钟)不会被这里截断(深度 review 核对)。
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
-                submit_result = await modal_client.submit_job(
-                    session, cfg, workflow=prompt,
-                    input_images=input_images or None, tier=tier, needs_gpu=needs_gpu,
-                    gpu_class=gpu_class, local_nodes=local_digests or None,
-                    job_id=caller_job_id,
-                )
+            dispatch_started = time.monotonic()
+            if ready and cfg.get("nas_direct_sdk"):
+                transport = "sdk-direct"
+                submit_result = await asyncio.to_thread(
+                    nas_transport.submit_sdk, cfg, prompt, caller_job_id,
+                    input_images or None, needs_gpu, gpu_class, local_digests or None)
+            else:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
+                    submit_result = await modal_client.submit_job(
+                        session, cfg, workflow=prompt,
+                        input_images=input_images or None, tier=tier, needs_gpu=needs_gpu,
+                        gpu_class=gpu_class, local_nodes=local_digests or None,
+                        job_id=caller_job_id,
+                    )
+            print(f"[modal_bridge] perf job={submit_result.get('id')} stage=dispatch "
+                  f"transport={transport} seconds={time.monotonic()-dispatch_started:.3f} "
+                  f"submit_total={time.monotonic()-submit_started:.3f}")
         except Exception as e:
             # 契约 C3:重试全部失败时 submit_job 抛 SubmitUnknown(带 .job_id)—— 任务**可能已经在
             # 云端跑了**(响应丢在网关)。回 job_id + outcome=unknown,前端按这个 id 进入正常轮询
@@ -1676,6 +1772,7 @@ def _setup_routes():
 
     @routes.post("/modal_bridge/check_models")
     @_admin_only
+    @_perf_route("check_models")
     async def _check_models(request: web.Request):
         """
         查工作流要的模型 Volume 有没有 / 本地能不能补(本地 SDK 直查 Volume)。
@@ -1739,6 +1836,7 @@ def _setup_routes():
 
     @routes.post("/modal_bridge/check_required_inputs")
     @_admin_only
+    @_perf_route("check_required_inputs")
     async def _check_required_inputs(request: web.Request):
         """提交前预检:按当前本地节点定义,找出 prompt 里「缺必填输入」的节点。
         body: {prompt}  返回: {missing:[{node_id,class_type,missing:[...]}]}
@@ -1755,6 +1853,7 @@ def _setup_routes():
 
     @routes.post("/modal_bridge/estimate_vram")
     @_admin_only
+    @_perf_route("estimate_vram")
     async def _estimate_vram(request: web.Request):
         """估工作流要加载的模型本地总大小(MB),供前端 ×1.3 对比所选显卡做显存预警。
         body: {prompt}
@@ -2113,6 +2212,7 @@ def _setup_routes():
 
     @routes.post("/modal_bridge/check_nodes")
     @_admin_only
+    @_perf_route("check_nodes")
     async def _check_nodes(request: web.Request):
         """
         双向同步规划:对比工作流用到的 custom_node 与 Modal 镜像,算出加/改/删。全本地解析,瞬时。
@@ -2127,7 +2227,11 @@ def _setup_routes():
 
         cfg = cfg_mod.load_config()
         baked = None
-        nodes_info, unchecked = await _fetch_cloud_node_info(cfg)
+        cached = _nas_health_get(cfg)
+        if cfg.get("nas_fast_path"):
+            nodes_info, unchecked = await _fetch_cloud_node_info(cfg, allow_cached=True)
+        else:
+            nodes_info, unchecked = await _fetch_cloud_node_info(cfg)
         if nodes_info is not None:
             # url/commit:云端 manifest 优先,本机清单兜底。以前只用本机清单,本机没有的节点
             # 被填成空 url → write_baked_nodes 出口丢弃 → 下次部署从镜像里删掉(多机互删)。
@@ -2144,6 +2248,17 @@ def _setup_routes():
         # + 未命中缓存的 Modal SDK 查询 0.8~2.4s,期间 websocket 进度、别的请求、版本检查全卡住
         # —— 注释里记过的「/version 6s 超时误判」就是这么来的(2026-09-23 review)。
         result = await asyncio.to_thread(node_sync.plan_node_sync, prompt, baked=baked)
+        if cached is not None and result.get("needs_deploy"):
+            # Revalidate before any deployment planning from cached metadata.
+            nodes_info, unchecked = await _fetch_cloud_node_info(cfg)
+            if nodes_info is None:
+                baked = None
+            else:
+                baked = await asyncio.to_thread(
+                    node_sync.complete_baked_entries, nodes_info["custom_nodes"],
+                    {n["name"]: n for n in node_sync.read_baked_nodes()},
+                    nodes_info.get("custom_nodes_manifest") or [])
+            result = await asyncio.to_thread(node_sync.plan_node_sync, prompt, baked=baked)
         # 只对 Volume 中实际存在的旧覆盖包发删除请求；expect_baked 仍保留全部应跑镜像版
         # 的节点,用于修复已解压旧包的暖容器以及列表查询暂时失败的情况。
         try:
@@ -2455,6 +2570,7 @@ def _setup_routes():
         return web.json_response({"ok": True, "state": state})
 
     @routes.get("/modal_bridge/version")
+    @_perf_route("version")
     async def _version(request: web.Request):
         """版本契约:比对本地插件版本 vs 云端部署的版本。
         返回 {ok, local, deployed, match, reachable}。
@@ -2481,24 +2597,31 @@ def _setup_routes():
         # 快速单次直查(不走 health 的 3×10s 重试,避免点 Modal 卡 30s 无反应)。
         url = modal_client._endpoint(cfg["modal_endpoint_base"], "health")
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6)) as s:
-                async with s.get(url, headers={"X-Bridge-Key": modal_client._key(cfg)},
-                                 allow_redirects=False) as r:   # 不带 key 跟随重定向,见 modal_client 顶部
-                    if r.status == 200:
-                        h = await r.json(content_type=None)
-                        if isinstance(h, dict):
-                            deployed = h.get("deployed_version")
-                            deployed_gpu = h.get("deployed_gpu")
-                            reachable = True
-                            _record_health(cfg.get("modal_endpoint_base"), h.get("healthy"))
-                    elif r.status == 404:
-                        err_kind = "not_deployed"  # endpoint 不存在 = app 没部署
-                    elif r.status == 401:
-                        # 契约 C7:key 不对单独归因 —— 以前混在 http_error 里,前端只能说「云端出错」,
-                        # 而这时该做的是重新部署刷新 key(2026-10-05 深度 review)。
-                        err_kind = "unauthorized"
-                    else:
-                        err_kind = "http_error"
+            h = _nas_health_get(cfg)
+            if h is not None:
+                deployed = h.get("deployed_version")
+                deployed_gpu = h.get("deployed_gpu")
+                reachable = True
+            else:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6)) as s:
+                    async with s.get(url, headers={"X-Bridge-Key": modal_client._key(cfg)},
+                                     allow_redirects=False) as r:   # 不带 key 跟随重定向,见 modal_client 顶部
+                        if r.status == 200:
+                            h = await r.json(content_type=None)
+                            if isinstance(h, dict):
+                                deployed = h.get("deployed_version")
+                                deployed_gpu = h.get("deployed_gpu")
+                                reachable = True
+                                _record_health(cfg.get("modal_endpoint_base"), h.get("healthy"))
+                                _nas_health_store(cfg, h)
+                        elif r.status == 404:
+                            err_kind = "not_deployed"  # endpoint 不存在 = app 没部署
+                        elif r.status == 401:
+                            # 契约 C7:key 不对单独归因 —— 以前混在 http_error 里,前端只能说「云端出错」,
+                            # 而这时该做的是重新部署刷新 key(2026-10-05 深度 review)。
+                            err_kind = "unauthorized"
+                        else:
+                            err_kind = "http_error"
         except asyncio.TimeoutError:
             # ⚠ 这个 6 秒是**挂钟**超时,而 ComfyUI 是单进程:本地采样(同步的 PyTorch 调用)
             # 期间 event loop 调度不到,3 s/it 的工作流两个迭代就吃满 —— 请求根本没轮到处理。

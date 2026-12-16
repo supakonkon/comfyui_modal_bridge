@@ -4,6 +4,8 @@ desktop 交付:小文件 base64、大文件写 Volume 直连取回;aigc-r2 交�
 由 aigc_delivery 流式直传 R2(见 discover_outputs / materialize_desktop_outputs)。
 """
 import base64
+import hashlib
+import re
 import json
 import os
 import socket
@@ -182,7 +184,7 @@ def _interrupted_text(d: dict) -> str:
             f"产物不完整,不算成功")
 
 
-def upload_images(images: list[dict]) -> dict:
+def upload_images(images: list[dict], job_id: str | None = None) -> dict:
     """把 base64 input images 上传到 ComfyUI(image-to-image 用)"""
     if not images:
         return {"status": "success"}
@@ -200,11 +202,30 @@ def upload_images(images: list[dict]) -> dict:
         name = image.get("name")
         try:
             data_uri = image.get("image")
-            if not isinstance(name, str) or not name or not isinstance(data_uri, str) or not data_uri:
-                raise ValueError(
-                    f"需要 {{name, image: data URI}} 形态(只支持图片参考);收到的键: {sorted(image)}")
-            b64 = data_uri.split(",", 1)[1] if "," in data_uri else data_uri
-            blob = base64.b64decode(b64)
+            if not isinstance(name, str) or not name:
+                raise ValueError("Input asset name required")
+            if "volume_path" in image:
+                digest = image.get("sha256")
+                if (not isinstance(job_id, str) or ".." in job_id
+                        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", job_id)
+                        or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+                    raise ValueError("Invalid input asset job ID or digest")
+                expected = f"_outputs/{job_id}/_inputs/{digest}"
+                if image["volume_path"] != expected:
+                    raise ValueError("Input asset outside job scope")
+                root = Path("/comfy-volume").resolve()
+                src = (root / expected).resolve()
+                if not src.is_relative_to(root):
+                    raise ValueError("Input asset outside mounted Volume")
+                blob = src.read_bytes()
+                if hashlib.sha256(blob).hexdigest() != digest:
+                    raise ValueError("Input asset digest mismatch")
+            else:
+                if not isinstance(data_uri, str) or not data_uri:
+                    raise ValueError(
+                        f"需要 {{name, image: data URI}} 形态(只支持图片参考);收到的键: {sorted(image)}")
+                b64 = data_uri.split(",", 1)[1] if "," in data_uri else data_uri
+                blob = base64.b64decode(b64)
             # ⚠ 子目录必须拆成 subfolder 字段单独发,不能整串塞进 filename。
             #   ComfyUI 的 image_upload 是 open(join(input_dir, normpath(subfolder), filename)),
             #   而 makedirs 只建到 subfolder 那一层 —— filename 里带 "refs/" 时
@@ -630,7 +651,12 @@ def run_workflow(workflow: dict, job_id: str, input_images: list[dict] | None = 
     """
     # 注:boot() 已 wait_comfy_ready 过;这里不再重复等(ComfyUI 若中途崩,下面 ws 连接会快速报错)
     if input_images:
-        up = upload_images(input_images)
+        t_input = time.monotonic()
+        if any(isinstance(im, dict) and "volume_path" in im for im in input_images):
+            up = upload_images(input_images, job_id=job_id)
+        else:
+            up = upload_images(input_images)
+        print(f"[bridge-perf] job={job_id} stage=input_materialize seconds={time.monotonic()-t_input:.3f}")
         if up["status"] == "error":
             raise ValueError(f"Input image upload failed: {up['details']}")
 
@@ -644,7 +670,12 @@ def run_workflow(workflow: dict, job_id: str, input_images: list[dict] | None = 
         ws = websocket.WebSocket()
         ws.connect(ws_url, timeout=10)
 
+        t_queue = time.monotonic()
         queued = queue_workflow(workflow, client_id)
+        print(f"[bridge-perf] job={job_id} stage=comfy_queue seconds={time.monotonic()-t_queue:.3f}")
+        first_exec = False
+        first_sampler = False
+        first_progress = False
         prompt_id = queued.get("prompt_id")
         if not prompt_id:
             raise ValueError(f"Missing prompt_id: {queued}")
@@ -679,10 +710,22 @@ def run_workflow(workflow: dict, job_id: str, input_images: list[dict] | None = 
                 t = msg.get("type")
                 data = msg.get("data", {})
                 if t == "executing":
+                    if data.get("prompt_id") == prompt_id and data.get("node") is not None:
+                        node = workflow.get(str(data["node"]), {})
+                        kind = node.get("class_type", "") if isinstance(node, dict) else ""
+                        if not first_exec:
+                            first_exec = True
+                            print(f"[bridge-perf] job={job_id} stage=first_node seconds={time.monotonic()-t_queue:.3f}")
+                        if not first_sampler and "sampler" in str(kind).lower():
+                            first_sampler = True
+                            print(f"[bridge-perf] job={job_id} stage=sampler_node seconds={time.monotonic()-t_queue:.3f}")
                     if data.get("node") is None and data.get("prompt_id") == prompt_id:
                         execution_done = True
                         break
                 elif t == "progress":
+                    if not first_progress and data.get("prompt_id") == prompt_id:
+                        first_progress = True
+                        print(f"[bridge-perf] job={job_id} stage=first_progress seconds={time.monotonic()-t_queue:.3f}")
                     # ComfyUI 每完成一步推一条 {value, max}(采样器为主,带进度条的节点都有)。
                     # 这里保持哑管道:原样上抛,s/it 的计算和限频写状态由 caller 决定。
                     if on_progress and data.get("prompt_id") == prompt_id:

@@ -323,7 +323,7 @@ def _sweep_job_state():
                     skip.add(jid)
                     return False
                 # 目录不存在是常态(产物已取回 / 本来就是小文件走 base64)→ 照常删索引
-        for k in (jid, f"{jid}:call", f"{jid}:progress"):  # 连带删独立键,不留孤儿
+        for k in (jid, f"{jid}:call", f"{jid}:progress", f"{jid}:sdk_unknown"):  # 连带删独立键,不留孤儿
             try:
                 del job_state[k]
             except Exception:
@@ -509,6 +509,7 @@ def _worker_boot(self, cpu: bool = False, load_local_nodes: bool = True):
     # cpu=True:CPU-only 容器(无 GPU)→ 给 ComfyUI 传 --cpu 强制 CPU 模式,根本不碰 CUDA 初始化,
     # 避免 CUDA 版 torch 在无驱动机器上自动探测的边角风险。GPU 容器走默认(自动用 CUDA)。
     self._cpu = cpu
+    boot_started = time.monotonic()
     models_vol.reload()  # 启动前同步 Volume(ComfyUI 还没打开文件,不冲突)
     # 本地自写节点(没有 git remote、传不上 GitHub 的那些)从 Volume 解压进 custom_nodes/。
     # 必须在 ComfyUI 起来之前做 —— 它只在启动时扫一次 custom_nodes。失败不阻断启动。
@@ -585,6 +586,7 @@ def _worker_boot(self, cpu: bool = False, load_local_nodes: bool = True):
             bits.append("sage-attention")
         mode = ", ".join(bits)
     print(f"[bridge] ComfyUI ready ({mode})")
+    print(f"[bridge-perf] stage=worker_boot seconds={time.monotonic()-boot_started:.3f}")
 
 
 def _worker_shutdown(self, wait_s: float = 20.0):
@@ -1002,6 +1004,11 @@ def _worker_run(workflow: dict, job_id: str, input_images: list | None = None,
                 pass
 
         # aigc-r2:只「发现」产物不读进内存(materialize=False),下面流式直传 R2。
+        if input_images:
+            staged = [im for im in input_images if isinstance(im, dict) and "volume_path" in im]
+            if staged and any(not (Path("/comfy-volume") / str(im["volume_path"])).is_file()
+                              for im in staged):
+                models_vol.reload()
         result = run_workflow(workflow=workflow, job_id=job_id, input_images=input_images,
                               materialize=(mode != "aigc-r2"), on_progress=_on_progress)
         if mode == "aigc-r2":
@@ -1453,6 +1460,17 @@ def status_endpoint(job_id: str, key: str = "", x_bridge_key: str = _Header(""))
         except Exception:
             pass
     out = {"id": job_id, **s}
+    if (s.get("status") == "queued" and s.get("submit_transport") == "sdk"
+            and job_state.get(f"{job_id}:sdk_unknown")
+            and job_state.get(f"{job_id}:call") == _CALL_PENDING):
+        out["status"] = "unknown"
+        out["error"] = "SDK spawn unconfirmed; do not resubmit with a different job ID"
+    if s.get("submit_transport") == "sdk" and s.get("status") in ("completed", "failed", "cancelled"):
+        # Direct submission skips /run; retain existing bounded cloud GC at terminal polling.
+        try:
+            _sweep_job_state()
+        except Exception:
+            pass
     if s.get("status") == "running":
         prog = job_state.get(f"{job_id}:progress")   # 进度在独立键里,见 _worker_run._on_progress
         if isinstance(prog, dict):

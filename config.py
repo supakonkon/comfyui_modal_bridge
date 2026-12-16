@@ -108,6 +108,8 @@ DEFAULT_CONFIG = {
     # 提交前对比工作流用到的 custom_node 与 Modal 镜像:缺的加、本地 commit 变了的更新、
     # 本地已卸载的从镜像清单里删掉,再重部署。本地始终是真源。
     "auto_check_nodes": True,
+    "nas_fast_path": False,
+    "nas_direct_sdk": False,
 }
 
 

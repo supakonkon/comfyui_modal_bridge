@@ -107,7 +107,7 @@ def record_deployed_reqs(cfg: dict, reqs) -> bool:
         _meta_dict(cfg)["deployed_local_node_reqs"] = list(reqs)
         return True
     except Exception as e:
-        print(f"[modal_bridge] ⚠ 记录已部署依赖清单失败(下次预检可能多问一次重建): {e}")
+        print(f"[modal_bridge] ⚠ Failed to record deployed dependencies (next preflight may request another rebuild): {e}")
         return False
 
 

@@ -212,7 +212,7 @@ def read_local_capability_file(path: str) -> str:
     try:
         data = _read_config_file(p)
     except ConfigCorrupt as e:
-        print(f"[modal_bridge] ⚠ 读不到 local_api_capability:{e}", file=sys.stderr)
+        print(f"[modal_bridge] ⚠ Cannot read local_api_capability:{e}", file=sys.stderr)
         return ""
     if data is None:
         return ""

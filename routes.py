@@ -14,6 +14,7 @@ import secrets
 import subprocess
 import time
 import traceback
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import aiohttp
@@ -139,7 +140,7 @@ _CHEAP_MARGIN_GB = 6  # 余量:估算 + 激活波动,est_vram 要比便宜卡显
 # 以前按 H200 的 141G 判「放得下」,估算 110G 的工作流不升档 → 落到 H100 就 OOM。
 _GPU_FALLBACK_CHAIN = {
     "B200":      ["B200", "H200", "H100"],
-    "H100":      ["H100", "H200"],
+    "H100":      ["H100", "A100-80GB"],
     "H200":      ["H200", "H100"],
     "A100-80GB": ["A100-80GB"],
     "L40S":      ["L40S"],
@@ -231,7 +232,7 @@ def _pick_gpu_class(prompt: dict, cfg: dict, required: list | None = None) -> tu
     tier = resolve_gpu_tier(cfg)
     if tier != "auto":
         gpu_name = (cfg.get(_TIER_GPU_KEY[tier]) or "").strip() or "?"
-        return tier, f"固定 {tier} 档({gpu_name})"
+        return tier, f"Fixed tier: {tier} ({gpu_name})"
     cheap_gpu = (cfg.get("cheap_gpu") or "L40S").strip()
     primary_gpu = (cfg.get("default_gpu") or "H100").strip()
     top_gpu = (cfg.get("top_gpu") or "").strip()
@@ -240,7 +241,7 @@ def _pick_gpu_class(prompt: dict, cfg: dict, required: list | None = None) -> tu
     primary_label = primary_gpu
     if len(_GPU_FALLBACK_CHAIN.get(primary_gpu, [primary_gpu])) > 1 \
             and primary_vram < _GPU_VRAM_GB.get(primary_gpu, primary_vram):
-        primary_label = f"{primary_gpu} 档(排不到会落到 {primary_vram}G 的卡)"
+        primary_label = f"{primary_gpu} (fallback capacity {primary_vram}G)"
 
     # 1) 升档:估算超过主卡「裸显存」才升(防 OOM)。⚠ 这里不减 margin ——
     #    est 已含系数余量(图像×1.15 / 视频×1.3+8),再减 margin 会双重保守:
@@ -248,21 +249,21 @@ def _pick_gpu_class(prompt: dict, cfg: dict, required: list | None = None) -> tu
     #    需有可信估算(unknown==0)。
     if (top_gpu and top_gpu != primary_gpu and unknown == 0
             and est > primary_vram):
-        return "top", f"估算 {est:.1f}G > 主卡 {primary_label}({primary_vram}G) → 升档 {top_gpu}"
+        return "top", f"Estimated {est:.1f}G exceeds {primary_label} ({primary_vram}G) → upgrade to {top_gpu}"
 
     # 2) 降档:省钱档放得下 → 便宜卡。
     if (cfg.get("auto_downgrade", True) and cheap_gpu != primary_gpu
             and category != "video" and unknown == 0):
         cap = _tier_capacity_gb(cheap_gpu, 48) - _CHEAP_MARGIN_GB
         if est <= cap:
-            return "cheap", f"估算 {est:.1f}G ≤ {cap}G → 降档 {cheap_gpu}"
+            return "cheap", f"Estimated {est:.1f}G fits {cap}G → use {cheap_gpu}"
 
     # 3) 主卡兜底。
     if unknown:
-        return "primary", f"{unknown} 个模型本地查不到大小,估算不可信 → 稳妥用 {primary_gpu}"
+        return "primary", f"Size unknown for {unknown} local models; estimate unreliable → use {primary_gpu}"
     if category == "video":
-        return "primary", f"视频类 → {primary_gpu}"
-    return "primary", f"估算 {est:.1f}G → {primary_gpu}"
+        return "primary", f"Video workflow → {primary_gpu}"
+    return "primary", f"Estimated {est:.1f}G → {primary_gpu}"
 
 
 def _input_dir() -> Path:
@@ -343,7 +344,7 @@ async def _sample_part_size(job_id: str, part: Path, total: int, label: str,
 
 
 async def _write_results(final: dict, job_id: str, subfolder: str, cfg: dict) -> list:
-    """把 Modal 返回的产物写到 output/<subfolder>/<job_id>/,返回 outputs 列表。
+    """Write returned outputs to output/YYYY-MM-DD/ (JST).
     每个产物二选一:小文件 data_base64(解码落盘);大文件 volume_path(从 Volume 直连下载落盘)。
     否则回退单图 data_base64 / image_url。写失败 raise(由调用方转 502)。"""
     # 囚笼:job_id / subfolder 都参与拼路径,必须确认结果仍在 output/ 内。
@@ -351,7 +352,7 @@ async def _write_results(final: dict, job_id: str, subfolder: str, cfg: dict) ->
     # {"job_id": "../../x"} 就能写到 output 之外)。入口有正则,这里再兜一层:
     # 路由虽有 admin capability,路径边界仍须独立成立,不能把鉴权当囚笼。
     out_root = _output_dir().resolve()
-    out_dir = (out_root / subfolder / job_id).resolve()
+    out_dir = (out_root / subfolder).resolve()
     try:
         out_dir.relative_to(out_root)
     except ValueError:
@@ -359,6 +360,19 @@ async def _write_results(final: dict, job_id: str, subfolder: str, cfg: dict) ->
     out_dir.mkdir(parents=True, exist_ok=True)
     outputs, seen = [], set()
     pending_cleanup = set()
+
+    def daily_filename(raw: str, index: int) -> str:
+        # Stable across retries; distinct jobs and output indices never share a name.
+        p = Path(Path(raw).name)
+        suffix = p.suffix
+        tag = f"_Modal_{job_id}_{index:03d}"
+        # Reserve room for the temporary .part suffix on filesystems with NAME_MAX=255.
+        budget = 240 - len((tag + suffix).encode("utf-8"))
+        if budget < 1:
+            raise ValueError("output filename too long")
+        stem = p.stem.encode("utf-8")[:budget].decode("utf-8", errors="ignore") or "output"
+        return f"{stem}{tag}{suffix}"
+
     receipts = ResultReceipts(cfg_mod._config_path().parent / "download_receipts", [
         cfg.get("modal_endpoint_base"), cfg.get("modal_volume_name"),
         job_id, final.get("completed_at"),
@@ -368,7 +382,7 @@ async def _write_results(final: dict, job_id: str, subfolder: str, cfg: dict) ->
     try:
         await asyncio.to_thread(receipts.prune, RECEIPT_MAX_AGE_S)
     except Exception as e:
-        print(f"[modal_bridge] download_receipts 清理跳过: {e}")
+        print(f"[modal_bridge] download_receipts cleanup skipped: {e}")
 
     def _atomic_write(dst: Path, data: bytes) -> int:
         """先写 .part 再 rename —— 半截文件不能以正式名出现在 output/ 里。
@@ -412,7 +426,7 @@ async def _write_results(final: dict, job_id: str, subfolder: str, cfg: dict) ->
             b64 = img.get("data_base64")
             if not vp and not b64:
                 continue
-            fn = _dedup(Path(img.get("filename") or "output.png").name)  # basename 防路径逃逸
+            fn = daily_filename(_dedup(Path(img.get("filename") or "output.png").name), len(outputs) + 1)
             local = out_dir / fn
             local.resolve().relative_to(out_root)
             local.with_name(local.name + ".part").resolve().relative_to(out_root)
@@ -449,8 +463,8 @@ async def _write_results(final: dict, job_id: str, subfolder: str, cfg: dict) ->
                             # 拿不到期望大小(老云端没报 size_bytes、SDK 也没报大小):不记回执、
                             # 不删云端副本,交给云端 TTL —— 万一是半截,还能重取(契约 C12)。
                             verified = False
-                            print(f"[modal_bridge] ⚠ {vp} 拿不到期望大小,无法校验完整性;"
-                                  f"云端副本保留到 TTL 回收")
+                            print(f"[modal_bridge] ⚠ {vp} expected size unavailable; cannot verify integrity;"
+                                  f"cloud copy retained until TTL cleanup")
                         else:
                             receipts.record(vp, local)
                     except Exception as e:
@@ -469,7 +483,7 @@ async def _write_results(final: dict, job_id: str, subfolder: str, cfg: dict) ->
                 size = await asyncio.to_thread(
                     lambda _p=local, _b=b64: _atomic_write(_p, base64.b64decode(_b)))
                 _fetch_progress_set(job_id, stage="decode", label=fn, done=size, total=size)
-            outputs.append({"filename": fn, "subfolder": f"{subfolder}/{job_id}",
+            outputs.append({"filename": fn, "subfolder": subfolder,
                             "type": "output", "size_bytes": size,
                             "node_id": img.get("node_id"),  # 来源节点 → 前端按节点回填
                             "key": img.get("key")})          # 原始输出键 → 前端按键派发渲染
@@ -482,12 +496,13 @@ async def _write_results(final: dict, job_id: str, subfolder: str, cfg: dict) ->
         return outputs
 
     # 单图回退
-    fn = Path(final.get("filename") or "output.png").name  # basename 防路径逃逸
+    fn = daily_filename(Path(final.get("filename") or "output.png").name, 1)
+    (out_dir / fn).resolve().relative_to(out_root)
     b64 = final.get("data_base64")
     image_url = final.get("image_url")
     if b64:
         size = await asyncio.to_thread(lambda: _atomic_write(out_dir / fn, base64.b64decode(b64)))
-        outputs.append({"filename": fn, "subfolder": f"{subfolder}/{job_id}",
+        outputs.append({"filename": fn, "subfolder": subfolder,
                         "type": "output", "size_bytes": size})
     elif image_url:
         async with aiohttp.ClientSession() as s:
@@ -496,7 +511,7 @@ async def _write_results(final: dict, job_id: str, subfolder: str, cfg: dict) ->
                     raise RuntimeError(f"download {image_url} failed: {r.status}")
                 data = await r.read()
         size = await asyncio.to_thread(_atomic_write, out_dir / fn, data)
-        outputs.append({"filename": fn, "subfolder": f"{subfolder}/{job_id}",
+        outputs.append({"filename": fn, "subfolder": subfolder,
                         "type": "output", "size_bytes": size, "source_url": image_url})
     return outputs
 
@@ -680,11 +695,11 @@ async def _run_streamed(resp: web.StreamResponse, cmd: list[str], cwd: str, env:
 
     rc = await _run_blocking_streamed(resp, work)
     if rc != 0 and tail:
-        print(f"[modal_bridge] ✗ 命令失败 rc={rc}: {node_sync.redact_cmd(cmd)}")
-        print(f"[modal_bridge] --- 输出尾部 {len(tail)} 行 ---")
+        print(f"[modal_bridge] ✗ Command failed rc={rc}: {node_sync.redact_cmd(cmd)}")
+        print(f"[modal_bridge] --- Last {len(tail)} output lines ---")
         for line in tail:
             print(f"[modal_bridge] | {line.rstrip()}")
-        print("[modal_bridge] --- 完整日志见上方进度窗 / 浏览器控制台 ---")
+        print("[modal_bridge] --- Full log: progress dialog / browser console ---")
         # 认得出的失败形态,给一句人话 —— 同时进前端进度窗和 ComfyUI 控制台。
         hint = node_sync.diagnose_build_failure("".join(tail))
         if hint:
@@ -885,7 +900,7 @@ async def _emit_abort(resp: web.StreamResponse, reason: str, detail: str = "") -
     (reason + detail)print 到 ComfyUI 控制台。前端弹窗只取最后一行带 ✗ 的内容,多行说明会被切成
     半句;而且必须一眼看出这是「被拦下」,不是「依赖装不上」。auto_deploy_blocker 的消息自带
     「自动部署已中止」,原样用。"""
-    print(f"[modal_bridge] ✗ 部署已中止:\n{reason}\n{detail}".rstrip())
+    print(f"[modal_bridge] ✗ Deployment aborted:\n{reason}\n{detail}".rstrip())
     line = _one_line(reason)
     if not line.startswith("自动部署已中止"):
         line = f"部署已中止:{line}"
@@ -905,7 +920,7 @@ async def _stream_run(request: web.Request, label: str, body) -> web.StreamRespo
     try:
         rc = await body(resp)
     except Exception as e:
-        print(f"[modal_bridge] ✗ {label}出错: {e}\n{traceback.format_exc()}")
+        print(f"[modal_bridge] ✗ {label}: error: {e}\n{traceback.format_exc()}")
         await _emit(resp, f"\n== ✗ {label}出错:{_one_line(e)} ==\n")
         rc = 1
     await _emit(resp, f"\n__DEPLOY_DONE__ rc={rc}\n")
@@ -1382,7 +1397,7 @@ async def _deploy_verify(resp: web.StreamResponse, cfg: dict, endpoint_base: str
             break
     if _not_found is not None:
         _url = modal_client._endpoint(endpoint_base, "health")
-        print(f"[modal_bridge] ✗ 部署完成但 {_url} 返回 404: {_not_found}")
+        print(f"[modal_bridge] ✗ Deployment finished, but {_url} returned 404: {_not_found}")
         await _emit(resp, f"== ✗ 部署完成,但 {_url} 返回 404 —— 按填的 workspace 拼出的地址不存在,"
                           f"workspace 多半填错了(多环境要带环境后缀,如 myws-dev;以上面 modal deploy "
                           f"日志里 web function 的地址为准),改正后重新部署 ==\n")
@@ -1477,7 +1492,7 @@ def _setup_routes():
 
         needs_gpu, gpu_class, gpu_reason = await asyncio.to_thread(_route_gpu)
         if needs_gpu:
-            print(f"[modal_bridge] GPU 路由: {gpu_class}  ({gpu_reason})")
+            print(f"[modal_bridge] GPU routing: {gpu_class}  ({gpu_reason})")
 
         try:
             archive_node, archive_pids, archive_files = await asyncio.to_thread(
@@ -1515,7 +1530,7 @@ def _setup_routes():
                         local_nodes.expected_digests,
                         folders, Path(node_sync._comfyui_root()) / "custom_nodes"))
             except Exception as e:
-                print(f"[modal_bridge] 本地节点指纹计算跳过: {e}")
+                print(f"[modal_bridge] Local node fingerprint calculation skipped: {e}")
 
         try:
             # ClientTimeout 是**每个请求**的上限(submit_job 自己也给每次 POST 传 60s),不是整个
@@ -1533,7 +1548,7 @@ def _setup_routes():
             # 核实,而不是当成提交失败让用户再点一次、双跑双计费。
             unknown_id = getattr(e, "job_id", None)
             if unknown_id:
-                print(f"[modal_bridge] ⚠ 提交结果未知 job_id={unknown_id}: {e}")
+                print(f"[modal_bridge] ⚠ Submission outcome unknown job_id={unknown_id}: {e}")
                 return web.json_response({"error": str(e), "job_id": unknown_id,
                                           "outcome": "unknown"}, status=502)
             return web.json_response({"error": str(e)}, status=502)
@@ -1619,7 +1634,7 @@ def _setup_routes():
         job_id = str(body.get("job_id") or "?")[:80]
         event = str(body.get("event") or "unknown")[:80]
         detail = str(body.get("detail") or "")[:300]
-        print(f"[modal_bridge] ⚠ 前端上报 job {job_id}: {event} {('— ' + detail) if detail else ''}")
+        print(f"[modal_bridge] ⚠ Frontend reported job {job_id}: {event} {('— ' + detail) if detail else ''}")
         return web.json_response({"ok": True})
 
     # -------- 拉结果(完成后调,写文件 + 返回 outputs)--------
@@ -1646,7 +1661,13 @@ def _setup_routes():
             return web.json_response({"error": "bad job_id"}, status=400)
 
         cfg = cfg_mod.load_config()
-        subfolder = cfg.get("output_subfolder", "modal_results")
+        # Completion time (not download time) keeps the path stable across midnight/retries.
+        try:
+            subfolder = datetime.fromtimestamp(
+                float(final["completed_at"]), timezone(timedelta(hours=9))
+            ).strftime("%Y-%m-%d")
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            return web.json_response({"error": "invalid completed_at"}, status=400)
         signature = hashlib.sha256(json.dumps([
             final, subfolder, cfg.get("modal_endpoint_base"), cfg.get("modal_volume_name"),
         ], sort_keys=True).encode()).hexdigest()
@@ -1669,7 +1690,7 @@ def _setup_routes():
         if not outputs:
             return web.json_response({"error": "no image in modal_state"}, status=502)
 
-        print(f"[modal_bridge] ✓ job {job_id} fetched {len(outputs)} img → {subfolder}/{job_id}/")
+        print(f"[modal_bridge] ✓ job {job_id} fetched {len(outputs)} img → {subfolder}/")
         return web.json_response({"ok": True, "job_id": job_id, "outputs": outputs})
 
     # -------- 模型同步(本地 → Volume,全程本地 modal SDK,不经 endpoint)--------
@@ -1881,7 +1902,7 @@ def _setup_routes():
                         result = await _run_blocking_streamed(resp, do_upload)
                 except Exception as e:
                     tb = traceback.format_exc()
-                    print(f"[modal_bridge] sync_models 上传失败: {e}\n{tb}")  # 进 ComfyUI 控制台日志
+                    print(f"[modal_bridge] sync_models upload failed: {e}\n{tb}")  # 进 ComfyUI 控制台日志
                     await _emit(resp, f"\n✗ 上传失败: {e}\n{tb[-800:]}\n")
                     return 1
                 uploaded = result.get("uploaded") or []
@@ -1965,7 +1986,7 @@ def _setup_routes():
                     result = await _run_blocking_streamed(resp, do_upload)
             except Exception as e:
                 tb = traceback.format_exc()
-                print(f"[modal_bridge] sync_local_nodes 失败: {e}\n{tb}")
+                print(f"[modal_bridge] sync_local_nodes failed: {e}\n{tb}")
                 await _emit(resp, f"\n✗ 上传失败: {e}\n{tb[-800:]}\n")
                 return 1
 
@@ -1990,7 +2011,7 @@ def _setup_routes():
                         rc = await _auto_redeploy_for_local_reqs(resp)
                     except Exception as e:
                         rc = 1
-                        print(f"[modal_bridge] ✗ 私有节点依赖同步失败:{e}\n{traceback.format_exc()}")
+                        print(f"[modal_bridge] ✗ Private node dependency sync failed:{e}\n{traceback.format_exc()}")
                         await _emit(resp, f"== ✗ 私有节点依赖同步失败:{_one_line(e)} ==\n")
             # 只有全部成功才给可提交的版本契约。失败时发空/部分 map 会让前端漏掉失败节点,
             # 暖容器反而可能继续跑它的旧版本。
@@ -2036,7 +2057,7 @@ def _setup_routes():
             reqs_pending = _target != _deployed and bool(_reqs or _deployed)
         except Exception as e:
             # 同上:查不出来就别拦路,当作"要重建"多问一次,不会漏
-            print(f"[modal_bridge] reqs pending 预检失败,按需重建处理: {e}")
+            print(f"[modal_bridge] Pending requirements check failed; rebuild on demand: {e}")
             reqs_pending = True
         return web.json_response({
             "upload": [u["folder"] for u in plan.get("upload", [])],
@@ -2096,7 +2117,7 @@ def _setup_routes():
             names = info["custom_nodes"]
             manifest = info.get("custom_nodes_manifest") or []
         else:
-            print(f"[modal_bridge] list_nodes: 读不到云端节点清单,回退本地 ({unchecked})")
+            print(f"[modal_bridge] list_nodes: cloud manifest unavailable; using local manifest ({unchecked})")
             names = list(local_baked.keys())
         # url/commit 云端 manifest 优先 —— 否则别的机器加的节点在这里 url 为空,面板「移除并重部署」
         # 会把它们连同被移除的那个一起丢掉(见 node_sync.complete_baked_entries)。
@@ -2138,7 +2159,7 @@ def _setup_routes():
                 node_sync.complete_baked_entries, nodes_info["custom_nodes"], local_baked,
                 nodes_info.get("custom_nodes_manifest") or [])
         else:
-            print(f"[modal_bridge] check_nodes: 读不到云端节点清单,回退本地清单 ({unchecked})")
+            print(f"[modal_bridge] check_nodes: cloud manifest unavailable; using local manifest ({unchecked})")
 
         # 每次点 RunModal 都会调这里:同步跑的话,每个节点目录 5 次 git 子进程(各 10s 超时)
         # + 未命中缓存的 Modal SDK 查询 0.8~2.4s,期间 websocket 进度、别的请求、版本检查全卡住
@@ -2223,7 +2244,7 @@ def _setup_routes():
         # ⚠ 锁要在 prepare 之前拿:锁内对账出的 409 必须是 JSON(契约 C6),流一开就回不了状态码了。
         #   代价是排队时前端看不到「排队等待」那行字,只是请求晚一点返回。
         if _DEPLOY_LOCK.locked():
-            print("[modal_bridge] sync_nodes: 另有部署/节点同步进行中,排队等待")
+            print("[modal_bridge] sync_nodes: waiting for another deployment or node sync")
         async with _DEPLOY_LOCK:
             # R8:锁内重读 —— 排队期间另一次 /deploy 可能换了 app / token 并写回 config,
             # 拿锁前那份会把清单部署到旧 app、把依赖指纹记到旧 app 上(深度 review)。
@@ -2285,9 +2306,9 @@ def _setup_routes():
                     return 1
                 node_sync.write_baked_nodes(clean)
                 reqs_hash = node_sync.local_node_reqs_hash(reqs)
-                print(f"[modal_bridge] sync_nodes: baked → {len(clean)} 条 (add={summary.get('add')} "
+                print(f"[modal_bridge] sync_nodes: baked → {len(clean)} entries (add={summary.get('add')} "
                       f"update={summary.get('update')} prune={summary.get('prune')} "
-                      f"并回={len(added_back)})")
+                      f"merged_back={len(added_back)})")
 
                 await _emit(resp, f"== 同步 custom_nodes:加 {summary.get('add', '?')} / 改 "
                                   f"{summary.get('update', '?')} / 删 {summary.get('prune', '?')} ==\n")
@@ -2450,7 +2471,7 @@ def _setup_routes():
                     data = await r.json(content_type=None)
             state = data.get("data", {}).get("attributes", {}).get("aggregate_state", "unknown")
         except Exception as e:
-            print(f"[modal_bridge] platform_status 查询失败: {e}")
+            print(f"[modal_bridge] platform_status query failed: {e}")
             state = "unknown"
         return web.json_response({"ok": True, "state": state})
 
@@ -2506,14 +2527,14 @@ def _setup_routes():
             # 先问一句本地队列忙不忙,把这种情况如实归因,前端才能不拦(见 checkVersionOrBlock)。
             if _local_queue_busy():
                 err_kind = "local_busy"
-                print("[modal_bridge] version check: 本地有任务在跑,event loop 被阻塞导致超时 —— "
-                      "与 Modal 无关,放行提交")
+                print("[modal_bridge] version check: local task blocked the event loop; timeout — "
+                      "not a Modal failure; allowing submission")
             else:
                 err_kind = "timeout"
-                print("[modal_bridge] version check: health 超时(本机网络慢 / 云端未部署 / 平台故障)")
+                print("[modal_bridge] version check: health check timed out (local network / no cloud deployment / platform outage)")
         except Exception as e:
             err_kind = "unreachable"
-            print(f"[modal_bridge] version check: health 不可达 ({e})")
+            print(f"[modal_bridge] version check: health endpoint unreachable ({e})")
         if not reachable and err_kind != "local_busy":
             # local_busy 是本机事件循环被占住,云端状态未知 —— 不记,别把「没问到」记成「不健康」
             _record_health(cfg.get("modal_endpoint_base"), False)

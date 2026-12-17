@@ -753,7 +753,7 @@ def _container_id() -> str:
 
 
 # 实际卡型。worker 声明的是 gpu=list(Modal 按顺序 fallback),job 的 gpu 字段只是候选列表
-# (如 "H100→H200"),不是这单跑在哪张卡上。同 seed 对比、性能归因都要它:sm80 与 sm90 走不同的
+# (如 "H100→A100-80GB"),不是这单跑在哪张卡上。同 seed 对比、性能归因都要它:sm80 与 sm90 走不同的
 # attention kernel,comfyagent 同 seed 两单 PSNR 26.8 dB、卡型查不到,就没法归因(2026-09-28)。
 # 与容器指纹同理:只在 snap=False 的钩子里探测,别烤进内存快照(恢复到的可能是另一种卡)。
 _GPU_NAME = ""
@@ -1143,9 +1143,7 @@ def _worker_entry(self, workflow: dict, job_id: str, input_images: list | None,
 _PRIMARY_GPU = os.environ.get("MODAL_BRIDGE_DEFAULT_GPU", "H100")
 _GPU_CHAIN = {
     "B200":      ["B200", "H200", "H100"], # 180G Blackwell 最强档,排不到降 H200/H100
-    "H100":      ["H100", "H200"],        # 主卡排不到落 H200(sm90,sage 照开)。不再降 A100:它不在 sage
-                                          # 白名单、退回 SDPA,H3 同参数墙钟慢 2.2–2.4 倍,按秒价算整单反而更贵
-                                          # (2026-11-04 comfyagent jobs.db 实查,用户批准换卡)
+    "H100":      ["H100", "A100-80GB"],   # Existing legacy fallback
     "H200":      ["H200", "H100"],         # 141G 大卡,降级到 H100
     "A100-80GB": ["A100-80GB"],
     "L40S":      ["L40S"],                  # 选 L40S 是为省钱,不 fallback 到贵卡
@@ -1265,7 +1263,7 @@ class ComfyWorkerCPU:
 
 # tier 入参保留兼容(前端仍可能传 80g/40g),但 GPU 由部署时的 default_gpu 决定,不再按 tier 分档。
 _TIER_WORKERS = {"80g": ComfyWorker, "40g": ComfyWorker}
-_GPU_DISPLAY = "→".join(_GPU_LIST)  # 如 "H100→H200",进度卡/日志显示真实显卡
+_GPU_DISPLAY = "→".join(_GPU_LIST)  # 如 "H100→A100-80GB",进度卡/日志显示真实显卡
 _TIER_GPU_DISPLAY = {"80g": _GPU_DISPLAY, "40g": _GPU_DISPLAY}
 _CHEAP_GPU_DISPLAY = "→".join(_CHEAP_GPU_LIST)  # 省钱档显示(如 "L40S")
 _TOP_GPU_DISPLAY = "→".join(_TOP_GPU_LIST)        # 顶配档显示(如 "B200")

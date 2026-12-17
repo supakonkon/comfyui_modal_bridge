@@ -8,6 +8,7 @@ from pathlib import PurePosixPath
 
 VERSION = 1
 SOCKETS = ("character", "character_2", "style", "style_2", "init_image", "init_mask")
+SNAPREF_FILES = ("__init__.py", "adapter_info.py", "mix.py", "mix_attention.py", "mix_rules.py", "simple.py")
 HEX = re.compile(r"[0-9a-f]{64}")
 JOB = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 
@@ -70,7 +71,7 @@ def validate(request):
     for k in ("positive", "negative"):
         require(isinstance(request[k], str), k)
     snap = request["snapref"]
-    fields(snap, ("enabled", "adapter", "character_mode", "character_strength", "style_strength", "fidelity", "two_characters"))
+    fields(snap, ("enabled", "adapter", "character_mode", "character_strength", "style_strength", "fidelity", "two_characters", "source_hashes"))
     require(type(snap["enabled"]) is bool and type(snap["two_characters"]) is bool, "snapref flags")
     if snap["enabled"]:
         model_name(snap["adapter"])
@@ -112,6 +113,12 @@ def validate(request):
         else:
             require(init["enabled"], "disabled Init asset")
     require(total_refs <= 8, "SnapRef reference count")
+    hashes = snap["source_hashes"]
+    require(isinstance(hashes, dict), "SnapRef source hashes")
+    if total_refs:
+        require(set(hashes) == set(SNAPREF_FILES) and all(isinstance(v, str) and HEX.fullmatch(v) for v in hashes.values()), "SnapRef source fingerprint")
+    else:
+        require(not hashes, "unused SnapRef source fingerprint")
     require(not init["enabled"] or "init_image" in assets, "Init image")
     require("init_mask" not in assets or "init_image" in assets, "Init mask")
     if init["enabled"]:

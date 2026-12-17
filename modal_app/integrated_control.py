@@ -32,15 +32,18 @@ class Busy(RuntimeError):
 
 
 class Coordinator:
-    def __init__(self, root, volume, locks):
+    def __init__(self, root, volume, locks, owner=None):
         self.root = Path(root)
         self.volume = volume
         self.locks = locks
         self.journal = self.root / "_control/v1.json"
+        self.owner = owner
+        self._mutating = False
 
     @contextlib.contextmanager
     def transaction(self):
-        token = uuid.uuid4().hex
+        token = {"nonce": uuid.uuid4().hex, "owner": self.owner, "at": time.time()}
+        self._mutating = False
         if not self.locks.put(LOCK, token, skip_if_exists=True):
             raise Busy("Coordinator busy; retry observation only")
         clean = False
@@ -57,12 +60,13 @@ class Coordinator:
         finally:
             # Never release an ambiguous lock after a failed write/commit.
             # Recover only after verifying owner termination and durable state.
-            if clean:
+            if clean or not self._mutating:
                 if self.locks.get(LOCK) != token:
                     raise RuntimeError("Coordinator ownership lost")
                 self.locks.pop(LOCK)
 
     def save(self, state):
+        self._mutating = True
         self.journal.parent.mkdir(parents=True, exist_ok=True)
         temp = self.journal.with_name(".journal-" + uuid.uuid4().hex)
         with temp.open("xb") as f:
@@ -108,6 +112,7 @@ class Coordinator:
                 decode(manifest, blob)
             except (ValueError, OSError, KeyError, TypeError) as exc:
                 return {"error": "invalid staged object: " + type(exc).__name__}
+            self._mutating = True
             target.mkdir(parents=True, exist_ok=True)
             for name, data in (("data", blob), ("manifest.json", canonical(manifest))):
                 temp = target / (".tmp-" + uuid.uuid4().hex)

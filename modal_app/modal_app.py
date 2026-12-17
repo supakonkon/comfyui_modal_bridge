@@ -59,6 +59,11 @@ DEPLOYED_VERSION = os.environ.get("MODAL_BRIDGE_VERSION", "unknown")  # 部署�
 DEPLOYED_COMFYUI_TAG = os.environ.get("MODAL_BRIDGE_COMFYUI_TAG", "v0.22.0")  # 云端 clone 的 ComfyUI tag
 
 app = modal.App(APP_NAME)
+# Register the integrated functions in this same deployment. Legacy runtime
+# containers need not import the separate integrated image definition.
+if modal.is_local():
+    from integrated_service import app as integrated_app
+    app.include(integrated_app)
 models_vol = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
 
 # secrets 含 BRIDGE_API_KEY(私有鉴权)+ 可选 HF_TOKEN。没建过则空 secret 兜底。

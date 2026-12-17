@@ -1,0 +1,293 @@
+"""Integrated functions included in the existing Modal deployment.
+
+The NAS calls the CPU coordinator through authenticated Modal SDK calls.
+Only submit may spawn a GPU worker. No public web endpoint is added.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+import zipfile
+
+import modal
+
+from generation_contract import SNAPREF_FILES, request_digest, required_models, digest
+from integrated_control import Coordinator, Busy
+from tensor_codec import decode
+
+APP_NAME = os.environ.get("MODAL_BRIDGE_APP_NAME", "comfyui-bridge")
+MODEL_VOLUME = os.environ.get("MODAL_BRIDGE_VOLUME", "comfyui-bridge-models")
+TRANSFER_VOLUME = MODEL_VOLUME + "-transfer"
+TAG = os.environ.get("MODAL_BRIDGE_COMFYUI_TAG", "v0.48.2")
+SCALEDOWN = int(os.environ.get("MODAL_BRIDGE_SCALEDOWN", "12"))
+TIMEOUT = int(os.environ.get("MODAL_BRIDGE_TIMEOUT", "1200"))
+DISABLE_DYNAMIC = os.environ.get("MODAL_BRIDGE_DISABLE_DYNAMIC_VRAM", "0") == "1"
+TIERS = {tier: os.environ.get("MODAL_BRIDGE_" + key, fallback)
+         for tier, key, fallback in (("cheap", "CHEAP_GPU", "L40S"),
+                                     ("primary", "DEFAULT_GPU", "H100"),
+                                     ("top", "TOP_GPU", "B200"))}
+ROOT = Path("/transfer")
+MODELS = Path("/comfy-volume")
+HERE = Path(__file__).resolve().parent
+SOURCES = ("generation_contract", "tensor_codec", "integrated_control", "gpu_runtime", "integrated_service")
+CODE_ID = digest({name: hashlib.sha256((HERE / (name + ".py")).read_bytes()).hexdigest()
+                  for name in SOURCES})
+RUNTIME_ID = digest({"code": CODE_ID, "tag": TAG, "gpus": TIERS,
+                     "disable_dynamic_vram": DISABLE_DYNAMIC,
+                     "scaledown": SCALEDOWN, "timeout": TIMEOUT})
+ENV = {k: v for k, v in os.environ.items() if k in (
+    "MODAL_BRIDGE_APP_NAME", "MODAL_BRIDGE_VOLUME", "MODAL_BRIDGE_COMFYUI_TAG",
+    "MODAL_BRIDGE_DEFAULT_GPU", "MODAL_BRIDGE_CHEAP_GPU", "MODAL_BRIDGE_TOP_GPU",
+    "MODAL_BRIDGE_SCALEDOWN", "MODAL_BRIDGE_TIMEOUT", "MODAL_BRIDGE_DISABLE_DYNAMIC_VRAM")}
+
+app = modal.App()
+models = modal.Volume.from_name(MODEL_VOLUME, create_if_missing=False)
+transfer = modal.Volume.from_name(TRANSFER_VOLUME, create_if_missing=True)
+locks = modal.Dict.from_name(APP_NAME + "-integrated-locks", create_if_missing=True)
+
+cpu_image = (modal.Image.debian_slim(python_version="3.12")
+             .pip_install("numpy", "zstandard", "lz4")
+             .env(ENV).add_local_python_source(*SOURCES))
+gpu_image = (modal.Image.from_registry("nvidia/cuda:13.0.0-cudnn-runtime-ubuntu24.04",
+                                      add_python="3.12")
+             .apt_install("git", "libgl1", "libglib2.0-0", "build-essential")
+             .run_commands("git clone --depth=1 --branch " + __import__("shlex").quote(TAG)
+                           + " https://github.com/Comfy-Org/ComfyUI /comfyui")
+             .pip_install("torch==2.13.*", "torchvision", "torchaudio",
+                          extra_index_url="https://download.pytorch.org/whl/cu130")
+             .run_commands("python -m pip install -r /comfyui/requirements.txt")
+             .pip_install("zstandard", "lz4").env(ENV)
+             .add_local_python_source(*SOURCES))
+
+CPU_KW = dict(image=cpu_image, timeout=120, min_containers=0,
+              max_containers=4, scaledown_window=12,
+              volumes={str(ROOT): transfer, str(MODELS): models.with_mount_options(read_only=True)})
+GPU_KW = dict(image=gpu_image, timeout=TIMEOUT, min_containers=0, max_containers=10,
+              scaledown_window=SCALEDOWN, retries=0,
+              volumes={str(ROOT): transfer, str(MODELS): models.with_mount_options(read_only=True)})
+
+
+def _coord():
+    return Coordinator(ROOT, transfer, locks, owner=modal.current_function_call_id())
+
+
+def _locked(fn, *args):
+    until = time.monotonic() + 35
+    while True:
+        try:
+            return fn(*args)
+        except Busy:
+            if time.monotonic() >= until:
+                raise
+            time.sleep(0.15)
+
+
+def _snapref_source(expected):
+    if not expected:
+        return {}
+    with zipfile.ZipFile(MODELS / "_local_nodes/snapref.zip") as z:
+        result = {}
+        for name in SNAPREF_FILES:
+            if z.getinfo(name).file_size > 4*1024*1024:
+                raise ValueError("SnapRef file too large")
+            data = z.read(name)
+            if hashlib.sha256(data).hexdigest() != expected[name]:
+                raise ValueError("SnapRef source changed; sync before submitting")
+            result[name] = data
+    return result
+
+
+def _preflight(request):
+    dg = request_digest(request)
+    if request["runtime_version"] != RUNTIME_ID:
+        raise ValueError("Integrated runtime changed; redeploy or refresh configuration")
+    models.reload()
+    aliases = {"diffusion_models": ("diffusion_models", "unet"),
+               "text_encoders": ("text_encoders", "clip")}
+    for kind, name in required_models(request):
+        paths = [MODELS / "models" / k / name for k in aliases.get(kind, (kind,))]
+        if not any(p.is_file() for p in paths):
+            raise FileNotFoundError("Missing model on Modal: " + kind + "/" + name)
+    _snapref_source(request["snapref"]["source_hashes"])
+    return dg
+
+
+def _result_path(jid):
+    return ROOT / "_integrated_outputs" / jid
+
+
+def _check_result(jid, dg, result):
+    folder = _result_path(jid)
+    meta = json.loads((folder / "result.json").read_bytes())
+    if meta != result or meta["job_id"] != jid or meta["request_digest"] != dg:
+        raise ValueError("Result identity mismatch")
+    # Verify persisted bytes, without re-decoding the full tensor in a CPU container.
+    payload = folder / "data"
+    if payload.stat().st_size != meta["manifest"]["byte_length"]:
+        raise ValueError("Result size mismatch")
+    with payload.open("rb") as f:
+        if hashlib.file_digest(f, "sha256").hexdigest() != meta["manifest"]["sha256"]:
+            raise ValueError("Result checksum mismatch")
+    return meta
+
+
+@app.function(**CPU_KW)
+def integrated_control(action, payload=None):
+    payload = payload or {}
+    if action == "health":
+        return {"code_id": CODE_ID, "runtime_id": RUNTIME_ID, "tag": TAG,
+                "tiers": TIERS, "transfer_volume": TRANSFER_VOLUME,
+                "model_volume": MODEL_VOLUME, "disable_dynamic_vram": DISABLE_DYNAMIC,
+                "scaledown_window": SCALEDOWN, "worker_timeout_sec": TIMEOUT}
+    c = _coord()
+    if action == "reserve":
+        request = payload["request"]
+        if request["runtime_version"] != RUNTIME_ID:
+            raise ValueError("Runtime mismatch")
+        return _locked(c.reserve, request)
+    if action == "gc":
+        return _locked(c.gc, payload.get("max_entries", 1000),
+                       payload.get("half_life_days", 14), payload.get("recency_days", 2),
+                       payload.get("recency_weight", 2))
+    jid, dg = payload["job_id"], payload["digest"]
+    if action == "missing":
+        return _locked(c.missing, jid, dg)
+    if action == "publish":
+        return _locked(c.publish, jid, dg, payload["upload_id"], payload["manifest"])
+    if action == "prepare":
+        return _locked(c.prepare, jid, dg, payload.get("half_life_days", 14))
+    if action == "begin_compute":
+        return _locked(c.begin_compute, jid, dg, payload["call_id"])
+    if action == "finish":
+        status = payload["status"]
+        result = payload.get("result")
+        if status == "completed":
+            transfer.reload()
+            _check_result(jid, dg, result)
+        return _locked(c.finish, jid, dg, payload["call_id"], status, result)
+    if action == "ack":
+        return _locked(c.acknowledge, jid, dg)
+    if action == "cancel":
+        job = _locked(c.request_cancel, jid, dg)
+        if job.get("cancel_requested") and job.get("call_id") and job.get("status") not in ("completed", "received", "failed", "cancelled"):
+            try:
+                modal.FunctionCall.from_id(job["call_id"]).cancel()
+            except Exception:
+                pass
+        return job
+    if action == "status":
+        job = _locked(c.status, jid, dg)
+        if job and job["status"] == "running":
+            # Recover a committed result even if the worker died before finish().
+            transfer.reload()
+            path = _result_path(jid) / "result.json"
+            if path.is_file():
+                result = json.loads(path.read_bytes())
+                _check_result(jid, dg, result)
+                _locked(c.finish, jid, dg, job["call_id"], "completed", result)
+                job = _locked(c.status, jid, dg)
+        return job
+    if action == "submit":
+        request = payload["request"]
+        if request["job_id"] != jid or request_digest(request) != dg:
+            raise ValueError("Request identity mismatch")
+        job = _locked(c.status, jid, dg)
+        if not job or job["status"] != "prepared":
+            return job
+        _preflight(request)
+        if not _locked(c.begin_spawn, jid, dg):
+            return _locked(c.status, jid, dg)
+        try:
+            fn = modal.Function.from_name(APP_NAME, "integrated_gpu_" + request["gpu_tier"])
+            call = fn.spawn(request)
+        except Exception:
+            return _locked(c.observe_spawn, jid, dg, None)
+        return _locked(c.observe_spawn, jid, dg, call.object_id)
+    raise ValueError("Unknown integrated control action")
+
+
+_NODES = None
+_SNAPREF = {}
+
+
+def _control(action, payload):
+    return modal.Function.from_name(APP_NAME, "integrated_control").remote(action, payload)
+
+
+def _run(request):
+    global _NODES
+    jid, dg = request["job_id"], request_digest(request)
+    cid = modal.current_function_call_id()
+    identity = {"job_id": jid, "digest": dg, "call_id": cid}
+    if not _control("begin_compute", identity):
+        return {"duplicate_or_cancelled": True}
+    try:
+        if request["runtime_version"] != RUNTIME_ID:
+            raise RuntimeError("Runtime changed")
+        begin = time.monotonic()
+        transfer.reload()
+        models.reload()
+        # Only the six reviewed SnapRef modules are imported, not all custom nodes.
+        hashes = request["snapref"]["source_hashes"]
+        snap_class = None
+        if _NODES is None:
+            from gpu_runtime import bootstrap
+            _NODES = bootstrap(DISABLE_DYNAMIC, MODELS / "models")
+        import folder_paths
+        for kind, aliases in (("diffusion_models", ("unet",)), ("text_encoders", ("clip",))):
+            for alias in aliases:
+                folder_paths.add_model_folder_path(kind, str(MODELS / "models" / alias))
+        if hashes:
+            from gpu_runtime import load_snapref
+            key = digest(hashes)
+            if key not in _SNAPREF:
+                source = _snapref_source(hashes)
+                target = Path(tempfile.mkdtemp(prefix="mb-snapref-"))
+                for name, data in source.items():
+                    (target / name).write_bytes(data)
+                _SNAPREF[key] = load_snapref(target, hashes)
+            snap_class = _SNAPREF[key]
+        def read_asset(aid):
+            folder = ROOT / "_assets/v1" / aid[:2] / aid
+            return json.loads((folder / "manifest.json").read_bytes()), (folder / "data").read_bytes()
+        from gpu_runtime import generate
+        manifest, blob, timings = generate(_NODES, request, read_asset, snap_class)
+        import torch
+        result = dict(job_id=jid, request_digest=dg, manifest=manifest,
+                      timings_s=timings, gpu=torch.cuda.get_device_name(),
+                      worker_s=time.monotonic() - begin)
+        folder = _result_path(jid)
+        folder.mkdir(parents=True, exist_ok=True)
+        with (folder / "data").open("xb") as f:
+            f.write(blob)
+        with (folder / "result.json").open("x") as f:
+            json.dump(result, f, separators=(",", ":"), allow_nan=False)
+        transfer.commit()
+    except BaseException:
+        try:
+            _control("finish", dict(identity, status="failed"))
+        except Exception:
+            pass
+        raise
+    # Do not mark a successfully committed image failed if the receipt update fails.
+    _control("finish", dict(identity, status="completed", result=result))
+    return {"completed": True, "job_id": jid}
+
+
+@app.function(gpu=TIERS["cheap"], **GPU_KW)
+def integrated_gpu_cheap(request):
+    return _run(request)
+
+
+@app.function(gpu=TIERS["primary"], **GPU_KW)
+def integrated_gpu_primary(request):
+    return _run(request)
+
+
+@app.function(gpu=TIERS["top"], **GPU_KW)
+def integrated_gpu_top(request):
+    return _run(request)

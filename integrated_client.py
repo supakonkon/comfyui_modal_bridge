@@ -106,6 +106,10 @@ class Client:
                     staged[aid] = (upload, manifest)
             for upload, manifest in staged.values():
                 self.call("publish", identity, upload_id=upload, manifest=manifest)
+                try:
+                    self.volume.remove_file("/_staging/" + upload, recursive=True)
+                except Exception:
+                    print("[modal_bridge] Integrated staging cleanup deferred:", upload)
         return self.call("prepare", identity,
                          half_life_days=float(self.cfg.get("asset_cache_frequency_half_life_days", 14)))
 

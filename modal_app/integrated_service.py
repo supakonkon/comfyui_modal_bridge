@@ -14,6 +14,7 @@ import time
 import zipfile
 
 import modal
+import re
 
 from generation_contract import SNAPREF_FILES, request_digest, required_models, digest
 from integrated_control import Coordinator, Busy
@@ -117,6 +118,8 @@ def _preflight(request):
 
 
 def _result_path(jid):
+    if not isinstance(jid, str) or not re.fullmatch(r'[0-9a-f]{64}', jid):
+        raise ValueError('Invalid integrated job ID')
     return ROOT / "_integrated_outputs" / jid
 
 
@@ -154,6 +157,10 @@ def integrated_control(action, payload=None):
                        payload.get("half_life_days", 14), payload.get("recency_days", 2),
                        payload.get("recency_weight", 2))
     jid, dg = payload["job_id"], payload["digest"]
+    if not isinstance(jid, str) or not re.fullmatch(r"[0-9a-f]{64}", jid):
+        raise ValueError("Invalid integrated job ID")
+    if not isinstance(dg, str) or not re.fullmatch(r"[0-9a-f]{64}", dg):
+        raise ValueError("Invalid request digest")
     if action == "missing":
         return _locked(c.missing, jid, dg)
     if action == "publish":

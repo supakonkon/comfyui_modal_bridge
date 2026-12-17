@@ -1,0 +1,265 @@
+"""CPU-side durable job reservation and asset pin/GC transaction core.
+
+All mutators must use this coordinator, with the SAME named Modal Dict and
+Transfer Volume across deployments. Only the coordinator writes the journal.
+Workers write immutable, job-specific result objects, never the journal.
+Do not mount this as a writable SQLite database across containers.
+"""
+from __future__ import annotations
+import contextlib
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import time
+import uuid
+try:
+    from .generation_contract import request_digest, HEX, JOB, canonical
+    from .tensor_codec import decode
+except ImportError:
+    from generation_contract import request_digest, HEX, JOB, canonical
+    from tensor_codec import decode
+
+TERMINAL = {"completed", "received", "failed", "cancelled"}
+LOCK = "integrated-v1:journal"
+ACTIVE = {"prepared", "submitting", "queued", "running", "unknown"}
+
+
+class Busy(RuntimeError):
+    pass
+
+
+class Coordinator:
+    def __init__(self, root, volume, locks):
+        self.root = Path(root)
+        self.volume = volume
+        self.locks = locks
+        self.journal = self.root / "_control/v1.json"
+
+    @contextlib.contextmanager
+    def transaction(self):
+        token = uuid.uuid4().hex
+        if not self.locks.put(LOCK, token, skip_if_exists=True):
+            raise Busy("Coordinator busy; retry observation only")
+        clean = False
+        try:
+            self.volume.reload()
+            if self.journal.exists():
+                state = json.loads(self.journal.read_bytes())
+                if state.get("version") != 1:
+                    raise RuntimeError("Unknown journal version")
+            else:
+                state = {"version": 1, "jobs": {}, "assets": {}}
+            yield state
+            clean = True
+        finally:
+            # Never release an ambiguous lock after a failed write/commit.
+            # Recover only after verifying owner termination and durable state.
+            if clean:
+                if self.locks.get(LOCK) != token:
+                    raise RuntimeError("Coordinator ownership lost")
+                self.locks.pop(LOCK)
+
+    def save(self, state):
+        self.journal.parent.mkdir(parents=True, exist_ok=True)
+        temp = self.journal.with_name(".journal-" + uuid.uuid4().hex)
+        with temp.open("xb") as f:
+            f.write(canonical(state))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, self.journal)
+        self.volume.commit()
+
+    def asset_path(self, asset_id):
+        if not isinstance(asset_id, str) or not HEX.fullmatch(asset_id):
+            raise ValueError("Invalid asset ID")
+        return self.root / "_assets/v1" / asset_id[:2] / asset_id
+
+    def missing(self, assets):
+        with self.transaction() as state:
+            return [a["id"] for a in assets
+                    if a["id"] not in state["assets"]
+                    or state["assets"][a["id"]].get("deleting")
+                    or not self.asset_path(a["id"]).is_dir()]
+
+    def publish(self, upload_id, manifest):
+        """Staging object: _staging/<uuid>/data; immutable until this call returns."""
+        if not isinstance(upload_id, str) or not HEX.fullmatch(upload_id):
+            raise ValueError("Invalid staging ID")
+        asset_id = manifest["asset"]["id"]
+        target = self.asset_path(asset_id)
+        with self.transaction() as state:
+            entry = state["assets"].get(asset_id)
+            if entry and not entry.get("deleting") and target.is_dir():
+                if entry["manifest"]["asset"] != manifest["asset"]:
+                    return {"error": "descriptor conflict"}
+                return {"published": True, "existing": True}
+            staged = self.root / "_staging" / upload_id / "data"
+            blob = staged.read_bytes()
+            decode(manifest, blob)
+            target.mkdir(parents=True, exist_ok=True)
+            # State is published only after both objects have been committed.
+            for name, data in (("data", blob), ("manifest.json", canonical(manifest))):
+                temp = target / (".tmp-" + uuid.uuid4().hex)
+                temp.write_bytes(data)
+                os.replace(temp, target / name)
+            self.volume.commit()
+            state["assets"][asset_id] = {"manifest": manifest, "frequency": 0.0,
+                "last_used": 0.0, "score_at": time.time()}
+            self.save(state)
+            return {"published": True, "existing": False}
+
+    def reserve(self, request, half_life_days=14):
+        """Reserve and pin assets BEFORE spawn; same ID never creates a second job."""
+        digest = request_digest(request)
+        jid = request["job_id"]
+        if not math.isfinite(half_life_days) or half_life_days <= 0:
+            raise ValueError("Invalid frequency half-life")
+        with self.transaction() as state:
+            previous = state["jobs"].get(jid)
+            if previous:
+                if previous["digest"] != digest:
+                    return {"error": "request digest conflict"}
+                return {"new": False, **previous}
+            assets = {a["id"]: a for a in request["assets"].values()}
+            for aid, descriptor in assets.items():
+                entry = state["assets"].get(aid)
+                if not entry or entry.get("deleting") or not self.asset_path(aid).is_dir():
+                    return {"error": "asset not published", "asset": aid}
+                if entry["manifest"]["asset"] != descriptor:
+                    return {"error": "asset descriptor conflict"}
+            now = time.time()
+            for aid in assets:
+                entry = state["assets"][aid]
+                elapsed = max(0.0, now - entry["score_at"])
+                entry["frequency"] = entry["frequency"] * 2**(-elapsed/(86400*half_life_days)) + 1
+                entry.update(last_used=now, score_at=now)
+            job = dict(digest=digest, status="prepared", assets=sorted(assets),
+                       created_at=now, call_id=None, cancel_requested=False)
+            state["jobs"][jid] = job
+            self.save(state)
+            return {"new": True, **job}
+
+    def _job(self, state, jid, digest):
+        if not isinstance(jid, str) or not JOB.fullmatch(jid):
+            raise ValueError("Invalid job ID")
+        job = state["jobs"].get(jid)
+        if not job or job["digest"] != digest:
+            return None
+        return job
+
+    def begin_spawn(self, jid, digest):
+        with self.transaction() as state:
+            job = self._job(state, jid, digest)
+            if not job or job["status"] != "prepared" or job["cancel_requested"]:
+                return False
+            job.update(status="submitting", spawn_at=time.time())
+            self.save(state)
+            return True
+
+    def observe_spawn(self, jid, digest, call_id=None):
+        """Unknown is durable. Neither unknown nor queued may re-enter begin_spawn."""
+        with self.transaction() as state:
+            job = self._job(state, jid, digest)
+            if not job:
+                return {"error": "unknown job or digest"}
+            if call_id:
+                if job["call_id"] and job["call_id"] != call_id:
+                    return {"error": "call ID conflict"}
+                job["call_id"] = call_id
+            if job["status"] in ("submitting", "unknown"):
+                job["status"] = "queued" if call_id else "unknown"
+            self.save(state)
+            return dict(job)
+
+    def begin_compute(self, jid, digest, call_id):
+        """Worker must obtain this durable transition before starting any compute."""
+        with self.transaction() as state:
+            job = self._job(state, jid, digest)
+            if not job or job["status"] not in ("submitting", "queued", "unknown"):
+                return False
+            if not call_id or (job["call_id"] and job["call_id"] != call_id):
+                return False
+            job["call_id"] = call_id
+            if job["cancel_requested"]:
+                job.update(status="cancelled", completed_at=time.time())
+                self.save(state)
+                return False
+            job.update(status="running", started_at=time.time())
+            self.save(state)
+            return True
+
+    def finish(self, jid, digest, call_id, status, result=None):
+        """Completed is legal only after immutable result object was committed by worker."""
+        if status not in ("completed", "failed", "cancelled"):
+            raise ValueError("Invalid terminal status")
+        if status == "completed" and not isinstance(result, dict):
+            raise ValueError("Result manifest required")
+        with self.transaction() as state:
+            job = self._job(state, jid, digest)
+            if not job or job["status"] != "running" or job["call_id"] != call_id:
+                return False
+            job.update(status=status, completed_at=time.time(), result=result)
+            self.save(state)
+            return True
+
+    def request_cancel(self, jid, digest):
+        with self.transaction() as state:
+            job = self._job(state, jid, digest)
+            if not job:
+                return {"error": "unknown job or digest"}
+            if job["status"] not in TERMINAL:
+                job["cancel_requested"] = True
+                if job["status"] == "prepared":
+                    job.update(status="cancelled", completed_at=time.time())
+                self.save(state)
+            return dict(job)
+
+    def acknowledge(self, jid, digest):
+        """Call only after NAS durable receipt. Keep the identity tombstone indefinitely."""
+        with self.transaction() as state:
+            job = self._job(state, jid, digest)
+            if not job or job["status"] not in ("completed", "received"):
+                return False
+            job.update(status="received", received_at=job.get("received_at") or time.time())
+            self.save(state)
+            return True
+
+    def status(self, jid, digest):
+        with self.transaction() as state:
+            job = self._job(state, jid, digest)
+            return dict(job) if job else None
+
+    def gc(self, max_entries=1000, half_life_days=14, recency_days=2, recency_weight=2):
+        if (type(max_entries) is not int or max_entries < 0
+                or not all(math.isfinite(x) and x > 0 for x in (half_life_days, recency_days))
+                or not math.isfinite(recency_weight) or recency_weight < 0):
+            raise ValueError("Invalid cache policy")
+        with self.transaction() as state:
+            pinned = {a for j in state["jobs"].values() if j["status"] in ACTIVE
+                      for a in j["assets"]}
+            assets = state["assets"]
+            now = time.time()
+            def score(aid):
+                e = assets[aid]
+                f = e["frequency"] * 2**(-max(0, now-e["score_at"])/(86400*half_life_days))
+                r = 2**(-max(0, now-e["last_used"])/(86400*recency_days))
+                return (f + recency_weight*r, e["last_used"], aid)
+            count = max(0, len(assets)-max_entries)
+            victims = sorted((a for a in assets if a not in pinned), key=score)[:count]
+            if not victims:
+                return []
+            for aid in victims:
+                assets[aid]["deleting"] = True
+            self.save(state)
+            for aid in victims:
+                p = self.asset_path(aid)
+                if p.exists():
+                    shutil.rmtree(p)
+            self.volume.commit()
+            for aid in victims:
+                del assets[aid]
+            self.save(state)
+            return victims

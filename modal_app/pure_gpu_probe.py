@@ -48,6 +48,9 @@ def run_probe(spec, claim):
     import comfy.memory_management as mem
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA unavailable")
+    from triton.runtime import driver
+    driver.active.get_current_device()
+    print("PREFLIGHT Triton NVIDIA driver: OK", flush=True)
     if enables_dynamic_vram() and mm.is_nvidia() and mm.torch_version_numeric >= (2, 8):
         try:
             ok = aimdo.init_devices((d.index, int(args.vram_headroom * 1024**3))
@@ -191,7 +194,18 @@ def main():
                            "test $(git -C /comfyui rev-parse HEAD) = d17e3b67206f516a278a7b4b22bd312cdb0ec2ca")
              .pip_install("torch==2.13.*", "torchvision", "torchaudio",
                           extra_index_url="https://download.pytorch.org/whl/cu130")
-             .run_commands("python -m pip install -r /comfyui/requirements.txt"))
+             .run_commands("python -m pip install -r /comfyui/requirements.txt")
+             .apt_install("build-essential")
+             .run_commands(
+                 "gcc --version",
+                 "python -c 'import subprocess, sysconfig, tempfile; "
+                 "from pathlib import Path; "
+                 "d=tempfile.TemporaryDirectory(); "
+                 "subprocess.run([\"gcc\", \"-shared\", \"-fPIC\", \"-x\", \"c\", "
+                 "\"-I\"+sysconfig.get_path(\"include\"), \"-\", \"-o\", "
+                 "str(Path(d.name)/\"probe.so\")], "
+                 "input=b\"#include <Python.h>\\nint probe(void){return 0;}\\n\", "
+                 "check=True); d.cleanup()'"))
     for name in files:
         image = image.add_local_file(str(a.snapref / name), "/opt/probe_snapref/" + name)
     app = modal.App("comfyui-pure-gpu-probe")

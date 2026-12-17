@@ -1,0 +1,7 @@
+# Integrated runtime migration
+
+The validated headless probe is the basis for the fixed generation runtime. Existing RunModal remains available. These modules are not yet exposed as a deployed endpoint or registered UI node; wire them only after the durable job/asset controller is in place.
+
+Current NAS Compose 0.48.2b contains startup reconciliation of routes.py, web/modal_bridge.js, node_sync.py, config.py and modal_volume.py. It rejects unknown source fingerprints and versions other than 0.8.60. Before installing this branch, migrate the reviewed English logs/UI, single-run seed randomization, legacy SaveImage preview registration/verification, JST completion-date outputs, and Danbooru history preparation/accepted-job recording into tracked source. Do not remove the existing guard until the replacement source and Compose are deployed together. Preserve all mounts, CPU dependencies, UID/GID and VPN routing. Do not publish the user's Compose or workflow exports.
+
+Priority: working integrated queue path, persistent asset cache, cross-container exclusion, durable job reservation/recovery and setup integration first. Same-seed legacy comparison and individual eight-reference, two-character, Init and LoRA GPU experiments follow implementation; these remain functional requirements.

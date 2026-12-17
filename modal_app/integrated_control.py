@@ -24,7 +24,7 @@ except ImportError:
 
 TERMINAL = {"completed", "received", "failed", "cancelled"}
 LOCK = "integrated-v1:journal"
-ACTIVE = {"prepared", "submitting", "queued", "running", "unknown"}
+ACTIVE = {"preparing", "prepared", "submitting", "queued", "running", "unknown"}
 
 
 class Busy(RuntimeError):
@@ -77,30 +77,38 @@ class Coordinator:
             raise ValueError("Invalid asset ID")
         return self.root / "_assets/v1" / asset_id[:2] / asset_id
 
-    def missing(self, assets):
+    def missing(self, jid, digest):
         with self.transaction() as state:
-            return [a["id"] for a in assets
-                    if a["id"] not in state["assets"]
-                    or state["assets"][a["id"]].get("deleting")
-                    or not self.asset_path(a["id"]).is_dir()]
+            job = self._job(state, jid, digest)
+            if not job or job["status"] != "preparing":
+                return {"error": "job not preparing"}
+            return {"missing": [aid for aid in job["assets"]
+                    if aid not in state["assets"]
+                    or state["assets"][aid].get("deleting")
+                    or not self.asset_path(aid).is_dir()]}
 
-    def publish(self, upload_id, manifest):
-        """Staging object: _staging/<uuid>/data; immutable until this call returns."""
+    def publish(self, jid, digest, upload_id, manifest):
+        """Only a reserved asset can be published; its pin precedes WAN staging."""
         if not isinstance(upload_id, str) or not HEX.fullmatch(upload_id):
             raise ValueError("Invalid staging ID")
         asset_id = manifest["asset"]["id"]
         target = self.asset_path(asset_id)
         with self.transaction() as state:
+            job = self._job(state, jid, digest)
+            if not job or job["status"] != "preparing" or job["descriptors"].get(asset_id) != manifest["asset"]:
+                return {"error": "asset not reserved"}
             entry = state["assets"].get(asset_id)
             if entry and not entry.get("deleting") and target.is_dir():
                 if entry["manifest"]["asset"] != manifest["asset"]:
                     return {"error": "descriptor conflict"}
                 return {"published": True, "existing": True}
             staged = self.root / "_staging" / upload_id / "data"
-            blob = staged.read_bytes()
-            decode(manifest, blob)
+            try:
+                blob = staged.read_bytes()
+                decode(manifest, blob)
+            except (ValueError, OSError, KeyError, TypeError) as exc:
+                return {"error": "invalid staged object: " + type(exc).__name__}
             target.mkdir(parents=True, exist_ok=True)
-            # State is published only after both objects have been committed.
             for name, data in (("data", blob), ("manifest.json", canonical(manifest))):
                 temp = target / (".tmp-" + uuid.uuid4().hex)
                 temp.write_bytes(data)
@@ -111,36 +119,56 @@ class Coordinator:
             self.save(state)
             return {"published": True, "existing": False}
 
-    def reserve(self, request, half_life_days=14):
-        """Reserve and pin assets BEFORE spawn; same ID never creates a second job."""
+    def reserve(self, request):
+        """Pin all requested IDs, even misses, before staging or GC can run."""
         digest = request_digest(request)
         jid = request["job_id"]
-        if not math.isfinite(half_life_days) or half_life_days <= 0:
-            raise ValueError("Invalid frequency half-life")
+        assets = {a["id"]: a for a in request["assets"].values()}
+        if any(assets[a["id"]] != a for a in request["assets"].values()):
+            raise ValueError("Conflicting descriptors")
         with self.transaction() as state:
             previous = state["jobs"].get(jid)
             if previous:
                 if previous["digest"] != digest:
                     return {"error": "request digest conflict"}
                 return {"new": False, **previous}
-            assets = {a["id"]: a for a in request["assets"].values()}
             for aid, descriptor in assets.items():
+                entry = state["assets"].get(aid)
+                if entry and entry["manifest"]["asset"] != descriptor:
+                    return {"error": "asset descriptor conflict"}
+            job = dict(digest=digest, status="preparing", assets=sorted(assets),
+                       descriptors=assets, created_at=time.time(), call_id=None,
+                       cancel_requested=False)
+            state["jobs"][jid] = job
+            self.save(state)
+            return {"new": True, **job}
+
+    def prepare(self, jid, digest, half_life_days=14):
+        """Count each asset once per job, only after all assets are published."""
+        if not math.isfinite(half_life_days) or half_life_days <= 0:
+            raise ValueError("Invalid frequency half-life")
+        with self.transaction() as state:
+            job = self._job(state, jid, digest)
+            if not job:
+                return {"error": "unknown job or digest"}
+            if job["status"] != "preparing":
+                return dict(job)
+            for aid, descriptor in job["descriptors"].items():
                 entry = state["assets"].get(aid)
                 if not entry or entry.get("deleting") or not self.asset_path(aid).is_dir():
                     return {"error": "asset not published", "asset": aid}
                 if entry["manifest"]["asset"] != descriptor:
                     return {"error": "asset descriptor conflict"}
             now = time.time()
-            for aid in assets:
+            for aid in job["assets"]:
                 entry = state["assets"][aid]
                 elapsed = max(0.0, now - entry["score_at"])
                 entry["frequency"] = entry["frequency"] * 2**(-elapsed/(86400*half_life_days)) + 1
                 entry.update(last_used=now, score_at=now)
-            job = dict(digest=digest, status="prepared", assets=sorted(assets),
-                       created_at=now, call_id=None, cancel_requested=False)
-            state["jobs"][jid] = job
+            job.update(status="prepared", prepared_at=now)
+            job.pop("descriptors", None)
             self.save(state)
-            return {"new": True, **job}
+            return dict(job)
 
     def _job(self, state, jid, digest):
         if not isinstance(jid, str) or not JOB.fullmatch(jid):
@@ -212,7 +240,7 @@ class Coordinator:
                 return {"error": "unknown job or digest"}
             if job["status"] not in TERMINAL:
                 job["cancel_requested"] = True
-                if job["status"] == "prepared":
+                if job["status"] in ("preparing", "prepared"):
                     job.update(status="cancelled", completed_at=time.time())
                 self.save(state)
             return dict(job)

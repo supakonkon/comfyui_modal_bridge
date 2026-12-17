@@ -13,8 +13,7 @@ comfyui_modal_bridge — 把当前工作流推送到 Modal Serverless 跑,结果
 WEB_DIRECTORY = "./web"
 
 # 不注册任何节点
-NODE_CLASS_MAPPINGS = {}
-NODE_DISPLAY_NAME_MAPPINGS = {}
+from .integrated_node import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
 
 
 # 注册 routes(import 时副作用)

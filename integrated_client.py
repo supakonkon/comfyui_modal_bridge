@@ -1,0 +1,227 @@
+"""NAS integrated client: authenticated SDK, durable receipts, no new job on ambiguity."""
+from __future__ import annotations
+import hashlib
+import io
+import json
+from pathlib import Path
+import threading
+import time
+import uuid
+
+from . import config, local_nodes, modal_volume
+from .integrated_cache import LocalCache
+from .modal_app.generation_contract import digest, request_digest, required_models, SNAPREF_FILES, SOCKETS
+from .modal_app.tensor_codec import encode
+
+HERE = Path(__file__).resolve().parent
+SOURCES = ("generation_contract", "tensor_codec", "integrated_control", "gpu_runtime", "integrated_service")
+_PREP_LOCK = threading.Lock()
+_TERMINAL = {"failed", "cancelled"}
+
+
+def _code_id():
+    return digest({name: hashlib.sha256((HERE / "modal_app" / (name + ".py")).read_bytes()).hexdigest()
+                   for name in SOURCES})
+
+
+def snapref_hashes():
+    path = HERE.parent / "snapref"
+    return {name: hashlib.sha256((path / name).read_bytes()).hexdigest() for name in SNAPREF_FILES}
+
+
+class Client:
+    def __init__(self, cfg=None):
+        import modal
+        self.modal = modal
+        self.cfg = cfg if cfg is not None else config.load_config()
+        modal_volume.apply_token(self.cfg)
+        app = self.cfg["modal_app_name"]
+        self.control = modal.Function.from_name(app, "integrated_control")
+        self.health = self.control.remote("health", {})
+        if self.health["code_id"] != _code_id():
+            raise RuntimeError("Integrated runtime differs from NAS; redeploy from Modal Setup")
+        if self.health["model_volume"] != self.cfg["modal_volume_name"]:
+            raise RuntimeError("Integrated Model Volume mismatch")
+        tier = self.cfg.get("gpu_tier")
+        if tier not in ("cheap", "primary", "top"):
+            raise RuntimeError("Select Cheap, Primary or Top in Modal Setup")
+        for t, field in (("cheap", "cheap_gpu"), ("primary", "default_gpu"), ("top", "top_gpu")):
+            if self.health["tiers"][t] != self.cfg[field]:
+                raise RuntimeError("GPU setting changed; redeploy from Modal Setup")
+        if (bool(self.cfg.get("disable_dynamic_vram", False)) != self.health["disable_dynamic_vram"]
+                or int(self.cfg.get("scaledown_window", 12)) != self.health["scaledown_window"]
+                or int(self.cfg.get("worker_timeout_sec", 1200)) != self.health["worker_timeout_sec"]):
+            raise RuntimeError("Runtime setting changed; redeploy from Modal Setup")
+        tag = self.cfg.get("comfyui_tag_pin") or self.cfg.get("comfyui_tag")
+        if tag and self.health["tag"] != tag:
+            raise RuntimeError("ComfyUI tag mismatch; redeploy from Modal Setup")
+        if self.cfg.get("use_sage_attention"):
+            raise RuntimeError("Pure runtime does not install SageAttention; disable that setting")
+        self.tier = tier
+        self.volume = modal.Volume.from_name(self.health["transfer_volume"], create_if_missing=False)
+        self.cache = LocalCache(config._config_path().parent / "integrated")
+
+    def call(self, action, identity=None, **kwargs):
+        data = dict(identity or {}, **kwargs)
+        result = self.control.remote(action, data)
+        if isinstance(result, dict) and result.get("error"):
+            raise RuntimeError(result["error"])
+        return result
+
+    def prepare_models(self, request):
+        from .routes import _local_model_resolver
+        required = [{"type": kind, "filename": name} for kind, name in required_models(request)]
+        with _PREP_LOCK:
+            check = modal_volume.check_models(self.cfg, required, _local_model_resolver())
+            if check["downloading"] or check["missing_no_source"]:
+                raise RuntimeError("Required model missing or still downloading")
+            if check["missing_local"]:
+                if not self.cfg.get("auto_sync_models", True):
+                    raise RuntimeError("Model sync required before generating")
+                modal_volume.upload_models(self.cfg, check["missing_local"])
+                check = modal_volume.check_models(self.cfg, required, _local_model_resolver())
+                if len(check["present"]) != len(required):
+                    raise RuntimeError("Model sync did not complete")
+            if request["snapref"]["source_hashes"]:
+                local = local_nodes.expected_digests(["snapref"], HERE.parent)
+                remote = local_nodes.volume_digests(self.cfg, ["snapref"])
+                if local != remote:
+                    if not self.cfg.get("auto_check_nodes", True):
+                        raise RuntimeError("SnapRef source sync required")
+                    uploaded = local_nodes.upload_local_nodes(self.cfg, ["snapref"], HERE.parent)
+                    if uploaded["failed"] or not uploaded["uploaded"]:
+                        raise RuntimeError("SnapRef source sync failed")
+                    if snapref_hashes() != request["snapref"]["source_hashes"]:
+                        raise RuntimeError("SnapRef changed during preparation")
+
+    def _prepare_assets(self, request, identity):
+        missing = self.call("missing", identity)["missing"]
+        staged = {}
+        if missing:
+            with self.volume.batch_upload() as batch:
+                for aid in missing:
+                    manifest, blob = self.cache.asset(aid)
+                    upload = uuid.uuid4().hex + uuid.uuid4().hex
+                    batch.put_file(io.BytesIO(blob), "/_staging/" + upload + "/data")
+                    staged[aid] = (upload, manifest)
+            for upload, manifest in staged.values():
+                self.call("publish", identity, upload_id=upload, manifest=manifest)
+        return self.call("prepare", identity,
+                         half_life_days=float(self.cfg.get("asset_cache_frequency_half_life_days", 14)))
+
+    def _gc(self):
+        policy = dict(half_life_days=float(self.cfg.get("asset_cache_frequency_half_life_days", 14)),
+                      recency_days=float(self.cfg.get("asset_cache_recency_half_life_days", 2)),
+                      recency_weight=float(self.cfg.get("asset_cache_recency_weight", 2)))
+        try:
+            self.cache.gc(max_entries=int(self.cfg.get("asset_cache_nas_max_entries", 200)), **policy)
+            self.call("gc", max_entries=int(self.cfg.get("asset_cache_modal_max_entries", 1000)), **policy)
+        except Exception as exc:
+            print("[modal_bridge] integrated cache GC deferred:", type(exc).__name__, flush=True)
+
+    def generate(self, request, encoded, history=(), accepted=None, progress=None):
+        from comfy.model_management import throw_exception_if_processing_interrupted
+        from comfy.model_management import InterruptProcessingException
+        request["runtime_version"] = self.health["runtime_id"]
+        request["gpu_tier"] = self.tier
+        dg, jid = request_digest(request), request["job_id"]
+        identity = dict(job_id=jid, digest=dg)
+        self.cache.reserve(request, encoded, history,
+                           float(self.cfg.get("asset_cache_frequency_half_life_days", 14)))
+        result = self.cache.result(jid, dg)
+        if result is not None:
+            # A previous ACK may have been lost; never regenerate an already received result.
+            try:
+                if self.call("ack", identity):
+                    self.cache.status(jid, dg, "received")
+            except Exception:
+                pass
+            return result
+        def report(stage):
+            throw_exception_if_processing_interrupted()
+            if progress:
+                progress(stage)
+        try:
+            report("preparing")
+            job = self.call("reserve", request=request)
+            state = job["status"]
+            if state == "preparing":
+                self.prepare_models(request)
+                self._prepare_assets(request, identity)
+                state = "prepared"
+            if state == "prepared":
+                report("submitting")
+                self.cache.status(jid, dg, "submitting")
+                try:
+                    self.call("submit", identity, request=request)
+                except Exception:
+                    # The request may have crossed the network. Observe only; no new ID/spawn.
+                    self.cache.status(jid, dg, "unknown")
+            timeout = max(180, int(self.cfg.get("worker_timeout_sec", 1200)) + 360)
+            deadline = time.monotonic() + timeout
+            seen_accept = False
+            last_state = None
+            while time.monotonic() < deadline:
+                throw_exception_if_processing_interrupted()
+                try:
+                    job = self.call("status", identity)
+                except Exception:
+                    time.sleep(1.5)
+                    continue
+                if not job:
+                    time.sleep(1.5)
+                    continue
+                state = job["status"]
+                if state != last_state:
+                    self.cache.status(jid, dg, state)
+                    report(state)
+                    last_state = state
+                if (state in ("queued", "running", "completed", "received")
+                        or job.get("call_id")) and not seen_accept:
+                    if accepted:
+                        try:
+                            accepted(jid, history)
+                            seen_accept = True
+                        except Exception as exc:
+                            print("[modal_bridge] integrated history update deferred:", type(exc).__name__, flush=True)
+                    else:
+                        seen_accept = True
+                if state in _TERMINAL:
+                    raise RuntimeError("Modal job " + jid + " " + state)
+                if state in ("completed", "received"):
+                    meta = job["result"]
+                    if meta["job_id"] != jid or meta["request_digest"] != dg:
+                        raise RuntimeError("Modal result identity mismatch")
+                    report("fetching")
+                    blob = b"".join(self.volume.read_file("/_integrated_outputs/" + jid + "/data"))
+                    result = self.cache.save_result(jid, dg, meta["manifest"], blob)
+                    try:
+                        if self.call("ack", identity):
+                            self.cache.status(jid, dg, "received")
+                    except Exception:
+                        print("[modal_bridge] result saved; ACK pending", flush=True)
+                    self._gc()
+                    return result
+                time.sleep(max(0.5, float(self.cfg.get("poll_interval_sec", 1.5))))
+            self.cache.status(jid, dg, "unknown")
+            raise RuntimeError("Modal job outcome unresolved; retained job ID " + jid)
+        except InterruptProcessingException:
+            try:
+                job = self.call("cancel", identity)
+                if job and job["status"] in _TERMINAL:
+                    self.cache.status(jid, dg, job["status"])
+            finally:
+                raise
+
+
+def encode_inputs(values):
+    descriptors, encoded = {}, {}
+    for socket in SOCKETS:
+        value = values.get(socket)
+        if value is None:
+            continue
+        manifest, data = encode(value.detach().cpu().numpy(), "BHW" if socket == "init_mask" else "BHWC")
+        asset = manifest["asset"]
+        descriptors[socket] = asset
+        encoded.setdefault(asset["id"], (manifest, data))
+    return descriptors, encoded

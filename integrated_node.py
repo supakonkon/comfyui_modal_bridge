@@ -1,0 +1,163 @@
+"""Standard ComfyUI Queue entry point for fixed remote image generation."""
+from __future__ import annotations
+import hashlib
+
+import folder_paths
+import torch
+import comfy.samplers
+import comfy.utils
+from comfy_execution.utils import get_executing_context
+
+from .modal_app.generation_contract import SOCKETS, VERSION
+from .integrated_client import Client, encode_inputs, snapref_hashes
+
+
+def _one(value, name):
+    if not isinstance(value, (tuple, list)) or len(value) != 1:
+        raise ValueError("Expected one value for " + name)
+    return value[0]
+
+
+def _images(value):
+    if value is None:
+        return None
+    images = [x for x in value if x is not None]
+    if not images:
+        return None
+    if len(images) == 1:
+        return images[0]
+    if any(tuple(x.shape[1:]) != tuple(images[0].shape[1:]) for x in images):
+        raise ValueError("IMAGE list has different shapes; supply an explicit IMAGE batch")
+    return torch.cat(images, dim=0)
+
+
+def _dropdown(kind, fallback="none"):
+    return folder_paths.get_filename_list(kind) or [fallback]
+
+
+class ModalLoRA:
+    @classmethod
+    def INPUT_TYPES(cls):
+        strength = {"default": 1.0, "min": -100.0, "max": 100.0, "step": 0.01}
+        return {"required": {"name": (_dropdown("loras"),),
+                             "strength_model": ("FLOAT", strength),
+                             "strength_clip": ("FLOAT", strength),
+                             "enabled": ("BOOLEAN", {"default": True})},
+                "optional": {"previous": ("MODAL_LORAS",)}}
+
+    RETURN_TYPES = ("MODAL_LORAS",)
+    FUNCTION = "build"
+    CATEGORY = "Modal Bridge"
+
+    def build(self, name, strength_model, strength_clip, enabled, previous=None):
+        loras = list(previous or [])
+        if enabled and (strength_model or strength_clip):
+            loras.append(dict(name=name, strength_model=strength_model, strength_clip=strength_clip))
+        return (loras,)
+
+
+class ModalGenerate:
+    @classmethod
+    def INPUT_TYPES(cls):
+        import nodes
+        clip_types = nodes.CLIPLoader.INPUT_TYPES()["required"]["type"]
+        dtype = nodes.UNETLoader.INPUT_TYPES()["required"]["weight_dtype"]
+        lazy = {"lazy": True}
+        strength = {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05, "lazy": True}
+        return {"required": {
+            "unet": (_dropdown("diffusion_models"),),
+            "weight_dtype": dtype,
+            "clip": (_dropdown("text_encoders"),),
+            "clip_type": clip_types,
+            "clip_device": (["default", "cpu"],),
+            "vae": (_dropdown("vae"),),
+            "positive": ("STRING", {"default": "", "multiline": True, "forceInput": False}),
+            "negative": ("STRING", {"default": "", "multiline": True, "forceInput": False}),
+            "snapref_enabled": ("BOOLEAN", {"default": False}),
+            "adapter": (["none"] + [n for n in _dropdown("loras") if "snapref" in n.lower()], lazy),
+            "character_mode": (["Character", "Character & Style"], lazy),
+            "character_strength": ("FLOAT", strength),
+            "style_strength": ("FLOAT", strength),
+            "fidelity": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05, "lazy": True}),
+            "two_characters": ("BOOLEAN", {"default": False, "lazy": True}),
+            "init_enabled": ("BOOLEAN", {"default": False}),
+            "seed": ("INT", {"default": 0, "min": 0, "max": 0xffffffffffffffff, "control_after_generate": True}),
+            "steps": ("INT", {"default": 30, "min": 1, "max": 10000}),
+            "cfg": ("FLOAT", {"default": 6.0, "min": 0.0, "max": 100.0, "step": 0.1}),
+            "sampler": (comfy.samplers.KSampler.SAMPLERS,),
+            "scheduler": (comfy.samplers.KSampler.SCHEDULERS,),
+            "denoise": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01}),
+            "width": ("INT", {"default": 1024, "min": 16, "max": 16384, "step": 8}),
+            "height": ("INT", {"default": 1024, "min": 16, "max": 16384, "step": 8}),
+            "batch_size": ("INT", {"default": 1, "min": 1, "max": 4096}),
+        }, "optional": {
+            **{name: ("IMAGE", lazy) for name in SOCKETS[:5]},
+            "init_mask": ("MASK", lazy),
+            "loras": ("MODAL_LORAS",),
+        }, "hidden": {"unique_id": "UNIQUE_ID", "dynprompt": "DYNPROMPT",
+                       "execution_list": "EXECUTION_LIST"}}
+
+    INPUT_IS_LIST = True
+    RETURN_TYPES = ("IMAGE",)
+    FUNCTION = "generate"
+    CATEGORY = "Modal Bridge"
+
+    @classmethod
+    def IS_CHANGED(cls, **kwargs):
+        return float("nan")
+
+    def check_lazy_status(self, snapref_enabled, init_enabled, unique_id, dynprompt, **kwargs):
+        node_id = _one(unique_id, "unique_id")
+        prompt = _one(dynprompt, "dynprompt")
+        connected = prompt.get_node(node_id)["inputs"]
+        keys = []
+        if _one(snapref_enabled, "snapref_enabled"):
+            keys += list(SOCKETS[:4]) + ["adapter", "character_mode", "character_strength",
+                                         "style_strength", "fidelity", "two_characters"]
+        if _one(init_enabled, "init_enabled"):
+            keys += list(SOCKETS[4:])
+        return [k for k in keys if k in connected and
+                (k not in kwargs or all(v is None for v in kwargs[k]))]
+
+    def generate(self, unique_id, dynprompt, execution_list, **kwargs):
+        ctx = get_executing_context()
+        if ctx is None or not ctx.prompt_id:
+            raise RuntimeError("Modal Generate requires the standard ComfyUI Queue")
+        node_id = str(_one(unique_id, "unique_id"))
+        job_id = hashlib.sha256((str(ctx.prompt_id) + ":" + node_id).encode()).hexdigest()
+        def val(name):
+            return _one(kwargs[name], name)
+        snap_on, init_on = val("snapref_enabled"), val("init_enabled")
+        values = {}
+        for name in SOCKETS:
+            if (name in SOCKETS[:4] and snap_on) or (name in SOCKETS[4:] and init_on):
+                values[name] = _images(kwargs.get(name))
+        assets, encoded = encode_inputs(values)
+        has_refs = any(name in assets for name in SOCKETS[:4])
+        snap = dict(enabled=snap_on, adapter=val("adapter") if snap_on else "none",
+                    character_mode=val("character_mode") if snap_on else "Character",
+                    character_strength=val("character_strength") if snap_on else 1.0,
+                    style_strength=val("style_strength") if snap_on else 1.0,
+                    fidelity=val("fidelity") if snap_on else 1.0,
+                    two_characters=val("two_characters") if snap_on else False,
+                    source_hashes=snapref_hashes() if has_refs else {})
+        request = dict(version=VERSION, job_id=job_id, runtime_version="0"*64, gpu_tier="primary",
+                       models={k: val(k) for k in ("unet", "weight_dtype", "clip", "clip_type", "clip_device", "vae")},
+                       loras=val("loras") if "loras" in kwargs else [],
+                       positive=val("positive"), negative=val("negative"), snapref=snap,
+                       init={"enabled": init_on},
+                       sampling={k: val(k) for k in ("seed", "steps", "cfg", "sampler", "scheduler",
+                                                     "denoise", "width", "height", "batch_size")},
+                       assets=assets)
+        bar = comfy.utils.ProgressBar(5)
+        stages = {"preparing": 1, "submitting": 2, "queued": 2, "running": 3,
+                  "completed": 4, "received": 4, "fetching": 4}
+        def progress(stage):
+            bar.update_absolute(stages.get(stage, 1), 5)
+        result = Client().generate(request, encoded, progress=progress)
+        bar.update_absolute(5, 5)
+        return (torch.from_numpy(result),)
+
+
+NODE_CLASS_MAPPINGS = {"ModalGenerate": ModalGenerate, "ModalLoRA": ModalLoRA}
+NODE_DISPLAY_NAME_MAPPINGS = {"ModalGenerate": "Modal Generate", "ModalLoRA": "Modal LoRA"}

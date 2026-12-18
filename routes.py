@@ -1370,9 +1370,15 @@ async def _deploy_locked(resp: web.StreamResponse, body: dict, token_id: str,
     await _emit(resp, f"\n== ✓ config 已写入(endpoint={endpoint_base})==\n")
     return 0, (_final, endpoint_base, cwd, env)
 
+def _check_integrated_runtime(cfg):
+    # Import lazily: legacy routes never need CPU tensor codecs to check health.
+    from .integrated_client import check_integrated_runtime
+    return check_integrated_runtime(cfg)
+
+
 async def _deploy_verify(resp: web.StreamResponse, cfg: dict, endpoint_base: str,
                          cwd: str, env: dict) -> int:
-    """/deploy 收尾(锁外即可):验证 /health,再跑节点兼容性检测。返回 rc。"""
+    """Verify both deployed routes; no automatic billable legacy GPU boot."""
     # 5) 验证 health。⚠ 404 = 拼出来的 endpoint 不存在:modal deploy 是按 token 部署到真实
     #    workspace 的,URL 却是按用户填的 workspace 拼的 —— 填错(或多环境少了后缀)时部署
     #    「成功」、之后每个请求都 404。以前这里只给一句「暂不可达」的警告、rc=0,前端报部署成功
@@ -1403,15 +1409,16 @@ async def _deploy_verify(resp: web.StreamResponse, cfg: dict, endpoint_base: str
                           f"日志里 web function 的地址为准),改正后重新部署 ==\n")
         return 1
 
-    # 6) 自定义节点兼容性检测(隔离 app,同镜像 boot 一次 ComfyUI,报每个节点导入成功/失败)。
-    #    只警告不阻断:坏节点不影响其它工作流,部署照样 rc=0。
-    await _emit(resp, "\n== 自定义节点兼容性检测(云端同镜像 boot 一次 ComfyUI,约 1 分钟)==\n")
+    # Verify actual integrated deployment through its CPU-only SDK endpoint.
+    # Do not turn a successful legacy HTTP health response into a false
+    # integrated success or launch a GPU just to inspect deployment metadata.
     try:
-        crc = await _run_streamed(resp, node_sync.node_compat_check_command(), cwd=cwd, env=env)
-        if crc != 0:
-            await _emit(resp, "== ⚠ 兼容性检测未跑完(不影响部署);可稍后手动 `modal run node_compat_check.py` ==\n")
+        integrated = await asyncio.to_thread(_check_integrated_runtime, cfg)
     except Exception as e:
-        await _emit(resp, f"== ⚠ 兼容性检测启动失败(忽略):{e} ==\n")
+        await _emit(resp, f"== ✗ Integrated runtime verification failed: {type(e).__name__} ==\n")
+        return 1
+    await _emit(resp, "== ✓ Integrated runtime: " + json.dumps(integrated, ensure_ascii=False) + " ==\n")
+    await _emit(resp, "Legacy GPU node compatibility probe is separate (not run automatically).\n")
     return 0
 
 
@@ -2449,6 +2456,11 @@ def _setup_routes():
         except cfg_mod.ConfigCorrupt as e:
             return _config_corrupt_response(e)
         if not full:
+            if request.query.get("integrated") == "1":
+                denied = _admin_denial(request)
+                if denied is not None:
+                    return denied
+                return web.json_response({"error": "Full health access required"}, status=403)
             return web.json_response({
                 "ok": True, **_cached_health(_limited_endpoint()), "limited": True,
                 "detail": "非本机访问未带有效 capability:只给最近一次检查的结论(10 分钟内、同一 endpoint),"
@@ -2457,7 +2469,14 @@ def _setup_routes():
             try:
                 h = await modal_client.health(s, cfg)
                 _record_health(cfg.get("modal_endpoint_base"), isinstance(h, dict) and h.get("healthy"))
-                return web.json_response({"ok": True, "modal": h})  # 不回传 config(含 token)
+                if request.query.get("integrated") == "1":
+                    try:
+                        integrated = await asyncio.to_thread(_check_integrated_runtime, cfg)
+                    except Exception as exc:
+                        return web.json_response({"ok": False, "modal": h,
+                            "error": "Integrated runtime check failed: " + type(exc).__name__}, status=502)
+                    return web.json_response({"ok": True, "modal": h, "integrated": integrated})
+                return web.json_response({"ok": True, "modal": h})  # Never echo config.
             except Exception as e:
                 _record_health(cfg.get("modal_endpoint_base"), False)
                 return web.json_response({"ok": False, "error": str(e)}, status=502)

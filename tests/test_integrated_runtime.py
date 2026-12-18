@@ -106,6 +106,59 @@ class IntegratedTest(unittest.TestCase):
             self.assertIn("error", b.reserve(conflict))
             self.assertNotIn(LOCK, lock)
 
+    def test_clean_lock_recovery_requires_terminal_owner(self):
+        with tempfile.TemporaryDirectory() as temp:
+            lock = Dict()
+            c = Coordinator(temp, Volume(), lock, owner="recovery")
+            old = dict(nonce="1"*32, owner="previous", at=1, phase="clean")
+            lock[LOCK] = old
+            self.assertFalse(c.recover_clean_lock(lambda owner: False))
+            self.assertEqual(lock[LOCK], old)
+            self.assertTrue(c.recover_clean_lock(lambda owner: owner == "previous"))
+            self.assertNotIn(LOCK, lock)
+            self.assertTrue(c.reserve(request())["new"])
+
+    def test_dirty_lock_survives_even_terminal_owner(self):
+        class FailedCommit(Volume):
+            def commit(self):
+                raise OSError("commit outcome unknown")
+        with tempfile.TemporaryDirectory() as temp:
+            lock = Dict()
+            c = Coordinator(temp, FailedCommit(), lock, owner="writer")
+            with self.assertRaises(OSError):
+                c.reserve(request())
+            self.assertEqual(lock[LOCK]["phase"], "dirty")
+            recovery = Coordinator(temp, Volume(), lock, owner="recovery")
+            self.assertFalse(recovery.recover_clean_lock(lambda owner: True))
+            with self.assertRaises(Busy):
+                recovery.reserve(request())
+
+    def test_recovery_claim_prevents_delete_of_new_owner(self):
+        with tempfile.TemporaryDirectory() as temp:
+            lock = Dict()
+            old = dict(nonce="1"*32, owner="previous", at=1, phase="clean")
+            lock[LOCK] = old
+            first = Coordinator(temp, Volume(), lock, owner="one")
+            second = Coordinator(temp, Volume(), lock, owner="two")
+            def delayed_evidence(owner):
+                self.assertTrue(first.recover_clean_lock(lambda who: True))
+                # The other caller started a new transaction after recovery.
+                lock[LOCK] = dict(nonce="2"*32, owner="new", at=2, phase="clean")
+                return True
+            self.assertFalse(second.recover_clean_lock(delayed_evidence))
+            self.assertEqual(lock[LOCK]["owner"], "new")
+
+    def test_invalid_journal_refuses_clean_lock_recovery(self):
+        with tempfile.TemporaryDirectory() as temp:
+            lock = Dict()
+            c = Coordinator(temp, Volume(), lock, owner="recovery")
+            c.journal.parent.mkdir()
+            c.journal.write_text('{"version":1,"jobs":[],"assets":{}}')
+            lock[LOCK] = dict(nonce="1"*32, owner="previous", at=1, phase="clean")
+            with self.assertRaises(RuntimeError):
+                c.recover_clean_lock(lambda owner: True)
+            self.assertIn(LOCK, lock)
+
     def test_result_gc_keeps_identity(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -171,6 +224,37 @@ class RecoveryTest(unittest.TestCase):
         for k in list(sys.modules):
             if k == name or k.startswith(name + "."):
                 del sys.modules[k]
+
+    def test_setup_health_checks_deployed_code_and_tiers_without_spawn(self):
+        cfg = dict(modal_app_name="mock", modal_volume_name="models",
+                   cheap_gpu="L4", default_gpu="A100", top_gpu="H100",
+                   gpu_tier="cheap", disable_dynamic_vram=False,
+                   scaledown_window=12, worker_timeout_sec=1200, comfyui_tag="v0.48.2")
+        health = dict(code_id=self.client._code_id(), tag=cfg["comfyui_tag"],
+                      tiers={"cheap": "L4", "primary": "A100", "top": "H100"},
+                      model_volume="models", transfer_volume="models-transfer",
+                      disable_dynamic_vram=False, scaledown_window=12, worker_timeout_sec=1200)
+        health["runtime_id"] = self.client.digest({"code": health["code_id"], "tag": health["tag"],
+            "gpus": health["tiers"], "disable_dynamic_vram": False, "scaledown": 12, "timeout": 1200})
+        calls = []
+        def remote(action, payload):
+            calls.append((action, payload))
+            return health
+        def from_name(app, name):
+            self.assertEqual((app, name), ("mock", "integrated_control"))
+            return types.SimpleNamespace(remote=remote)
+        sdk = types.SimpleNamespace(Function=types.SimpleNamespace(from_name=from_name))
+        self.assertEqual(self.client.check_integrated_runtime(cfg, sdk), health)
+        self.assertEqual(calls, [("health", {})])
+        self.client.verify_runtime_health(dict(cfg, gpu_tier="top"), health)
+        with self.assertRaisesRegex(RuntimeError, "GPU setting changed"):
+            self.client.verify_runtime_health(dict(cfg, top_gpu="B200"), health)
+        with self.assertRaisesRegex(RuntimeError, "runtime differs"):
+            self.client.verify_runtime_health(cfg, dict(health, code_id="0"*64))
+        with self.assertRaisesRegex(RuntimeError, "Volume mismatch"):
+            self.client.verify_runtime_health(cfg, dict(health, transfer_volume="unrelated"))
+        with self.assertRaisesRegex(RuntimeError, "identity inconsistent"):
+            self.client.verify_runtime_health(cfg, dict(health, runtime_id="0"*64))
 
     def test_local_receipt_does_not_construct_modal_client(self):
         self.cache.save_result(self.jid, self.dg, self.manifest, self.blob)

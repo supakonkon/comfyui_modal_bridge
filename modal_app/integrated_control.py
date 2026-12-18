@@ -10,6 +10,7 @@ import contextlib
 import json
 import math
 import os
+import re
 from pathlib import Path
 import shutil
 import time
@@ -39,33 +40,89 @@ class Coordinator:
         self.owner = owner
         self._mutating = False
 
+    def _read_state(self):
+        self.volume.reload()
+        if not self.journal.exists():
+            return {"version": 1, "jobs": {}, "assets": {}}
+        state = json.loads(self.journal.read_bytes())
+        if (state.get("version") != 1 or not isinstance(state.get("jobs"), dict)
+                or not isinstance(state.get("assets"), dict)):
+            raise RuntimeError("Invalid coordinator journal")
+        return state
+
+    def _mark_dirty(self):
+        # Record the possibility of pending Volume writes BEFORE touching the
+        # Volume. A lost commit response must never be mistaken for a clean lock.
+        if self._mutating:
+            return
+        self._mutating = True
+        self._phase("dirty")
+
+    def _phase(self, phase):
+        if self.locks.get(LOCK) != self._token:
+            raise RuntimeError("Coordinator ownership lost")
+        token = dict(self._token, phase=phase)
+        self.locks.put(LOCK, token)
+        self._token = token
+
+    def recover_clean_lock(self, owner_finished):
+        """Reclaim only a clean lock whose exact owner is positively terminal.
+
+        Modal Dict has atomic put-if-absent, not compare-and-delete. A claim
+        scoped to the old nonce prevents two recoverers from deleting a new
+        owner's lock. Dirty/old-format locks and ambiguous observations remain
+        fail-closed, since a pending Volume commit may still become visible.
+        """
+        old = self.locks.get(LOCK)
+        if (not isinstance(old, dict) or old.get("phase") != "clean"
+                or not old.get("owner") or not isinstance(old.get("nonce"), str)
+                or not re.fullmatch(r"[0-9a-f]{32}", old["nonce"])):
+            return False
+        if not owner_finished(old["owner"]):
+            return False
+        claim_key = LOCK + ":recovery:" + old["nonce"]
+        claim = {"nonce": uuid.uuid4().hex, "owner": self.owner}
+        if not self.locks.put(claim_key, claim, skip_if_exists=True):
+            return False
+        removing = False
+        try:
+            if self.locks.get(LOCK) != old:
+                return False
+            self._read_state()
+            if self.locks.get(LOCK) != old:
+                return False
+            removing = True
+            self.locks.pop(LOCK)
+            removing = False
+            return True
+        finally:
+            # If remove had an ambiguous outcome, keep the claim. A new
+            # transaction can still acquire LOCK once it is actually absent.
+            if not removing and self.locks.get(claim_key) == claim:
+                self.locks.pop(claim_key)
+
     @contextlib.contextmanager
     def transaction(self):
-        token = {"nonce": uuid.uuid4().hex, "owner": self.owner, "at": time.time()}
+        self._token = {"nonce": uuid.uuid4().hex, "owner": self.owner,
+                       "at": time.time(), "phase": "clean"}
         self._mutating = False
-        if not self.locks.put(LOCK, token, skip_if_exists=True):
+        if not self.locks.put(LOCK, self._token, skip_if_exists=True):
             raise Busy("Coordinator busy; retry observation only")
         clean = False
         try:
-            self.volume.reload()
-            if self.journal.exists():
-                state = json.loads(self.journal.read_bytes())
-                if state.get("version") != 1:
-                    raise RuntimeError("Unknown journal version")
-            else:
-                state = {"version": 1, "jobs": {}, "assets": {}}
-            yield state
+            yield self._read_state()
             clean = True
         finally:
-            # Never release an ambiguous lock after a failed write/commit.
-            # Recover only after verifying owner termination and durable state.
             if clean or not self._mutating:
-                if self.locks.get(LOCK) != token:
+                if self._mutating:
+                    # Every mutation returned after its explicit commit.
+                    self._phase("clean")
+                if self.locks.get(LOCK) != self._token:
                     raise RuntimeError("Coordinator ownership lost")
                 self.locks.pop(LOCK)
 
     def save(self, state):
-        self._mutating = True
+        self._mark_dirty()
         self.journal.parent.mkdir(parents=True, exist_ok=True)
         temp = self.journal.with_name(".journal-" + uuid.uuid4().hex)
         with temp.open("xb") as f:
@@ -111,7 +168,7 @@ class Coordinator:
                 decode(manifest, blob)
             except (ValueError, OSError, KeyError, TypeError) as exc:
                 return {"error": "invalid staged object: " + type(exc).__name__}
-            self._mutating = True
+            self._mark_dirty()
             target.mkdir(parents=True, exist_ok=True)
             for name, data in (("data", blob), ("manifest.json", canonical(manifest))):
                 temp = target / (".tmp-" + uuid.uuid4().hex)

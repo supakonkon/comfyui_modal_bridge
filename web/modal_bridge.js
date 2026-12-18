@@ -3346,14 +3346,14 @@ async function openDeployDialog() {
     statusEl.textContent = t("test.running");
     statusEl.style.color = "#9aa";
     logEl.style.display = "block";
-    logEl.textContent = "GET /modal_bridge/health …\n";
+    logEl.textContent = "GET /modal_bridge/health?integrated=1 …\n";
     try {
-      const r = await bridgeFetch("/modal_bridge/health");
+      const r = await bridgeFetch("/modal_bridge/health?integrated=1");
       const data = await r.json();
       // 只打 modal/error,不打 data.config(里面含 token)
-      logEl.textContent += JSON.stringify(data.modal ?? { error: data.error ?? "unknown" }, null, 2) + "\n";
+      logEl.textContent += JSON.stringify({ modal: data.modal, integrated: data.integrated, error: data.error }, null, 2) + "\n";
       logEl.scrollTop = logEl.scrollHeight;
-      if (r.ok && data.ok && data.modal?.healthy) {
+      if (r.ok && data.ok && data.modal?.healthy && data.integrated) {
         const m = data.modal;
         const nodes = Array.isArray(m.custom_nodes) ? m.custom_nodes.length : "?";
         statusEl.textContent = t("test.ok", { ver: m.deployed_version ?? "?", warm: m.warm_containers ?? 0, nodes });

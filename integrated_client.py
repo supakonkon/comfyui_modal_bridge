@@ -28,32 +28,68 @@ def snapref_hashes():
     return {name: hashlib.sha256((path / name).read_bytes()).hexdigest() for name in SNAPREF_FILES}
 
 
+def read_runtime_health(cfg, modal_sdk=None):
+    """Authenticated CPU-only runtime check; never spawn or deploy a worker."""
+    if modal_sdk is None:
+        import modal as modal_sdk
+    modal_volume.apply_token(cfg)
+    control = modal_sdk.Function.from_name(cfg["modal_app_name"], "integrated_control")
+    health = control.remote("health", {})
+    if not isinstance(health, dict):
+        raise RuntimeError("Invalid integrated runtime health response")
+    return control, health
+
+
+def verify_runtime_health(cfg, health, recovery=False):
+    """Compare actual deployment to the current local code and setup settings."""
+    expected_volume = cfg["modal_volume_name"]
+    if (health.get("model_volume") != expected_volume
+            or health.get("transfer_volume") != expected_volume + "-transfer"):
+        raise RuntimeError("Integrated Volume mismatch")
+    if recovery:
+        return
+    if health.get("code_id") != _code_id():
+        raise RuntimeError("Integrated runtime differs from NAS; redeploy from Modal Setup")
+    for t, field in (("cheap", "cheap_gpu"), ("primary", "default_gpu"), ("top", "top_gpu")):
+        if health.get("tiers", {}).get(t) != cfg[field]:
+            raise RuntimeError("GPU setting changed; redeploy from Modal Setup")
+    if (bool(cfg.get("disable_dynamic_vram", False)) != health.get("disable_dynamic_vram")
+            or int(cfg.get("scaledown_window", 12)) != health.get("scaledown_window")
+            or int(cfg.get("worker_timeout_sec", 1200)) != health.get("worker_timeout_sec")):
+        raise RuntimeError("Runtime setting changed; redeploy from Modal Setup")
+    tag = cfg.get("comfyui_tag_pin") or cfg.get("comfyui_tag")
+    if tag and health.get("tag") != tag:
+        raise RuntimeError("ComfyUI tag mismatch; redeploy from Modal Setup")
+    expected_id = digest({"code": health["code_id"], "tag": health["tag"],
+                          "gpus": health["tiers"],
+                          "disable_dynamic_vram": health["disable_dynamic_vram"],
+                          "scaledown": health["scaledown_window"],
+                          "timeout": health["worker_timeout_sec"]})
+    if health.get("runtime_id") != expected_id:
+        raise RuntimeError("Integrated runtime identity inconsistent")
+
+
+def check_integrated_runtime(cfg, modal_sdk=None):
+    _, health = read_runtime_health(cfg, modal_sdk)
+    verify_runtime_health(cfg, health)
+    # Whitelist only public operational metadata; never log credentials.
+    return {k: health[k] for k in ("code_id", "runtime_id", "tag", "tiers",
+                                    "model_volume", "transfer_volume",
+                                    "disable_dynamic_vram", "scaledown_window",
+                                    "worker_timeout_sec")}
+
+
 class Client:
     def __init__(self, cfg=None, recovery=False):
         import modal
         self.modal = modal
         self.cfg = cfg if cfg is not None else config.load_config()
-        modal_volume.apply_token(self.cfg)
         app = self.cfg["modal_app_name"]
-        self.control = modal.Function.from_name(app, "integrated_control")
-        self.health = self.control.remote("health", {})
-        if not recovery and self.health["code_id"] != _code_id():
-            raise RuntimeError("Integrated runtime differs from NAS; redeploy from Modal Setup")
-        if self.health["model_volume"] != self.cfg["modal_volume_name"]:
-            raise RuntimeError("Integrated Model Volume mismatch")
+        self.control, self.health = read_runtime_health(self.cfg, modal)
+        verify_runtime_health(self.cfg, self.health, recovery=recovery)
         tier = self.cfg.get("gpu_tier")
         if not recovery and tier not in ("cheap", "primary", "top"):
             raise RuntimeError("Select Cheap, Primary or Top in Modal Setup")
-        for t, field in (("cheap", "cheap_gpu"), ("primary", "default_gpu"), ("top", "top_gpu")):
-            if not recovery and self.health["tiers"][t] != self.cfg[field]:
-                raise RuntimeError("GPU setting changed; redeploy from Modal Setup")
-        if not recovery and (bool(self.cfg.get("disable_dynamic_vram", False)) != self.health["disable_dynamic_vram"]
-                or int(self.cfg.get("scaledown_window", 12)) != self.health["scaledown_window"]
-                or int(self.cfg.get("worker_timeout_sec", 1200)) != self.health["worker_timeout_sec"]):
-            raise RuntimeError("Runtime setting changed; redeploy from Modal Setup")
-        tag = self.cfg.get("comfyui_tag_pin") or self.cfg.get("comfyui_tag")
-        if not recovery and tag and self.health["tag"] != tag:
-            raise RuntimeError("ComfyUI tag mismatch; redeploy from Modal Setup")
         if not recovery and self.cfg.get("use_sage_attention"):
             raise RuntimeError("Pure runtime does not install SageAttention; disable that setting")
         self.tier = tier

@@ -62,6 +62,7 @@ def _isolate(monkeypatch, tmp_path):
         rec.health_calls += 1
         return {"healthy": True, "custom_nodes": ["n"], "custom_nodes_manifest": [{"name": "n"}]}
     monkeypatch.setattr(modal_client, "health", fake_health)
+    monkeypatch.setattr(rt, "_check_integrated_runtime", lambda cfg: {"runtime_id": "mock"})
 
     async def fake_list_nodes(session, cfg):
         raise RuntimeError("测试:/health 不可达")
@@ -92,6 +93,34 @@ def _isolate(monkeypatch, tmp_path):
     if p.exists():
         p.unlink()        # 损坏的 config 会让 _set_cfg 拒绝覆盖 —— 先删再恢复
     harness._set_cfg()
+
+
+def test_explicit_health_checks_integrated_but_periodic_health_does_not(monkeypatch, _isolate):
+    checks = []
+    def check(cfg):
+        checks.append(cfg["modal_app_name"])
+        return {"runtime_id": "mock"}
+    monkeypatch.setattr(rt, "_check_integrated_runtime", check)
+    async def go(c):
+        ordinary = await c.get("/modal_bridge/health")
+        assert ordinary.status == 200 and "integrated" not in await ordinary.json()
+        explicit = await c.get("/modal_bridge/health?integrated=1")
+        assert explicit.status == 200 and (await explicit.json())["integrated"]["runtime_id"] == "mock"
+    harness._run(go)
+    assert len(checks) == 1
+
+
+def test_deploy_does_not_claim_integrated_success_on_mismatch(monkeypatch, _isolate):
+    def fail(cfg):
+        raise RuntimeError("mismatch")
+    monkeypatch.setattr(rt, "_check_integrated_runtime", fail)
+    async def go(c):
+        r = await c.post("/modal_bridge/deploy", json=DEPLOY_BODY)
+        return await r.text()
+    output = harness._run(go)
+    assert _rc(output) == 1
+    assert "Integrated runtime verification failed" in output
+    assert not any(kind == "compat" for kind, app in _isolate.cmds)
 
 
 def _last_marked(text: str, mark: str = "✗") -> str:
@@ -511,7 +540,7 @@ def test_secret_is_written_after_reconcile_and_new_key_is_saved_first(monkeypatc
 
     assert _rc(harness._run(go)) == 0
     assert order == ["reconcile", "reqs"]
-    assert [k for k, _ in _isolate.cmds] == ["secret", "deploy", "compat"], _isolate.cmds
+    assert [k for k, _ in _isolate.cmds] == ["secret", "deploy"], _isolate.cmds
     key, saved = _isolate.secret_key_in_config[0]
     assert key.startswith("bk-") and key == saved, "新 key 没有在写 Secret 之前落 config"
     assert cfg_mod.load_config()["bridge_api_key"] == key

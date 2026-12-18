@@ -3,6 +3,7 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 # 同一分支新推一次就取消上一次还在跑的(省 runner、结果更快)
 concurrency:
@@ -84,4 +85,4 @@ jobs:
       - name: Check JS syntax
         run: node --check web/modal_bridge.js
       - name: JS auth + recovery regression tests
-        run: bash .github/ci-offline.sh node --test tests/test_web_auth.cjs tests/test_web_recovery.cjs
+        run: bash .github/ci-offline.sh node --test tests/test_web_auth.cjs tests/test_web_recovery.cjs tests/test_fix_web.cjs tests/test_fix_r2_web.cjs

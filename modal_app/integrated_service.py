@@ -64,7 +64,7 @@ gpu_image = (modal.Image.from_registry("nvidia/cuda:13.0.0-cudnn-runtime-ubuntu2
              .add_local_python_source(*SOURCES))
 
 CPU_KW = dict(image=cpu_image, timeout=120, min_containers=0,
-              max_containers=4, scaledown_window=12,
+              max_containers=4, scaledown_window=12, retries=0,
               volumes={str(ROOT): transfer, str(MODELS): models.with_mount_options(read_only=True)})
 GPU_KW = dict(image=gpu_image, timeout=TIMEOUT, min_containers=0, max_containers=10,
               scaledown_window=SCALEDOWN, retries=0,
@@ -75,12 +75,30 @@ def _coord():
     return Coordinator(ROOT, transfer, locks, owner=modal.current_function_call_id())
 
 
+def _owner_finished(call_id):
+    # A returned output or explicit terminal timeout/cancellation is evidence.
+    # Poll timeout, missing/expired output, transport and permission errors
+    # are NOT evidence that an owner has stopped writing.
+    try:
+        modal.FunctionCall.from_id(call_id).get(timeout=0)
+    except (modal.exception.FunctionTimeoutError, modal.exception.InputCancellation):
+        return True
+    except Exception:
+        return False
+    return True
+
+
 def _locked(fn, *args):
     until = time.monotonic() + 35
+    checked = False
     while True:
         try:
             return fn(*args)
         except Busy:
+            if not checked:
+                checked = True
+                if fn.__self__.recover_clean_lock(_owner_finished):
+                    continue
             if time.monotonic() >= until:
                 raise
             time.sleep(0.15)
@@ -240,7 +258,10 @@ _SNAPREF = {}
 
 
 def _control(action, payload):
-    return modal.Function.from_name(APP_NAME, "integrated_control").remote(action, payload)
+    result = modal.Function.from_name(APP_NAME, "integrated_control").remote(action, payload)
+    if isinstance(result, dict) and result.get("error"):
+        raise RuntimeError(result["error"])
+    return result
 
 
 def _run(request):

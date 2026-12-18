@@ -16,7 +16,7 @@ import zipfile
 import modal
 import re
 
-from generation_contract import SNAPREF_FILES, request_digest, required_models, digest
+from generation_contract import SNAPREF_FILES, request_digest, required_models, digest, runtime_identity
 from integrated_control import Coordinator, Busy
 
 APP_NAME = os.environ.get("MODAL_BRIDGE_APP_NAME", "comfyui-bridge")
@@ -36,9 +36,11 @@ HERE = Path(__file__).resolve().parent
 SOURCES = ("generation_contract", "tensor_codec", "integrated_control", "gpu_runtime", "integrated_service")
 CODE_ID = digest({name: hashlib.sha256((HERE / (name + ".py")).read_bytes()).hexdigest()
                   for name in SOURCES})
-RUNTIME_ID = digest({"code": CODE_ID, "tag": TAG, "gpus": TIERS,
-                     "disable_dynamic_vram": DISABLE_DYNAMIC,
-                     "scaledown": SCALEDOWN, "timeout": TIMEOUT})
+RUNTIME_METADATA = {"app_name": APP_NAME, "code_id": CODE_ID, "tag": TAG,
+                    "tiers": TIERS, "model_volume": MODEL_VOLUME, "transfer_volume": TRANSFER_VOLUME,
+                    "disable_dynamic_vram": DISABLE_DYNAMIC, "scaledown_window": SCALEDOWN,
+                    "worker_timeout_sec": TIMEOUT}
+RUNTIME_ID = runtime_identity(RUNTIME_METADATA)
 ENV = {k: v for k, v in os.environ.items() if k in (
     "MODAL_BRIDGE_APP_NAME", "MODAL_BRIDGE_VOLUME", "MODAL_BRIDGE_COMFYUI_TAG",
     "MODAL_BRIDGE_DEFAULT_GPU", "MODAL_BRIDGE_CHEAP_GPU", "MODAL_BRIDGE_TOP_GPU",
@@ -159,15 +161,12 @@ def _check_result(jid, dg, result):
 def integrated_control(action, payload=None):
     payload = payload or {}
     if action == "health":
-        return {"code_id": CODE_ID, "runtime_id": RUNTIME_ID, "tag": TAG,
-                "tiers": TIERS, "transfer_volume": TRANSFER_VOLUME,
-                "model_volume": MODEL_VOLUME, "disable_dynamic_vram": DISABLE_DYNAMIC,
-                "scaledown_window": SCALEDOWN, "worker_timeout_sec": TIMEOUT}
+        return dict(RUNTIME_METADATA, runtime_id=RUNTIME_ID)
     c = _coord()
     if action == "reserve":
         request = payload["request"]
         if request["runtime_version"] != RUNTIME_ID:
-            raise ValueError("Runtime mismatch")
+            raise ValueError("Integrated runtime or setup settings changed; redeploy from Modal Setup")
         return _locked(c.reserve, request)
     if action == "gc":
         return _locked(c.gc, payload.get("max_entries", 1000),

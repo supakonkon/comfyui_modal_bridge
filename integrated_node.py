@@ -93,6 +93,8 @@ class ModalGenerate:
         }, "optional": {
             **{name: ("IMAGE", lazy) for name in SOCKETS[:5]},
             "init_mask": ("MASK", lazy),
+            "init_repeat": ("INT", {"default": 0, "min": 0, "max": 4096, "lazy": True,
+                                   "tooltip": "0 uses Batch Size; otherwise the original Repeat Latent Batch count."}),
             "loras": ("MODAL_LORAS",),
         }, "hidden": {"unique_id": "UNIQUE_ID", "dynprompt": "DYNPROMPT",
                        "execution_list": "EXECUTION_LIST"}}
@@ -115,7 +117,7 @@ class ModalGenerate:
             keys += list(SOCKETS[:4]) + ["adapter", "character_mode", "character_strength",
                                          "style_strength", "fidelity", "two_characters"]
         if _one(init_enabled, "init_enabled"):
-            keys += list(SOCKETS[4:])
+            keys += list(SOCKETS[4:]) + ["init_repeat"]
         return [k for k in keys if k in connected and
                 (k not in kwargs or all(v is None for v in kwargs[k]))]
 
@@ -141,11 +143,16 @@ class ModalGenerate:
                     fidelity=val("fidelity") if snap_on else 1.0,
                     two_characters=val("two_characters") if snap_on else False,
                     source_hashes=snapref_hashes() if has_refs else {})
+        init = {"enabled": init_on}
+        if init_on and "init_repeat" in kwargs:
+            repeat = val("init_repeat")
+            if repeat:
+                init["repeat"] = repeat
         request = dict(version=VERSION, job_id=job_id, runtime_version="0"*64, gpu_tier="primary",
                        models={k: val(k) for k in ("unet", "weight_dtype", "clip", "clip_type", "clip_device", "vae")},
                        loras=val("loras") if "loras" in kwargs else [],
                        positive=val("positive"), negative=val("negative"), snapref=snap,
-                       init={"enabled": init_on},
+                       init=init,
                        sampling={k: val(k) for k in ("seed", "steps", "cfg", "sampler", "scheduler",
                                                      "denoise", "width", "height", "batch_size")},
                        assets=assets)

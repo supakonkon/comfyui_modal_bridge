@@ -9,7 +9,7 @@ import uuid
 
 from . import config, local_nodes, modal_volume
 from .integrated_cache import LocalCache
-from .modal_app.generation_contract import digest, request_digest, required_models, SNAPREF_FILES, SOCKETS
+from .modal_app.generation_contract import digest, request_digest, required_models, SNAPREF_FILES, SOCKETS, runtime_identity
 from .modal_app.tensor_codec import encode
 
 HERE = Path(__file__).resolve().parent
@@ -40,8 +40,26 @@ def read_runtime_health(cfg, modal_sdk=None):
     return control, health
 
 
+def expected_runtime(cfg):
+    """Calculate the deployment identity without a cloud round trip."""
+    tag = cfg.get("comfyui_tag_pin") or cfg.get("comfyui_tag")
+    if not tag:
+        raise RuntimeError("Deploy from Modal Setup to select the ComfyUI tag")
+    volume = cfg["modal_volume_name"]
+    metadata = {"app_name": cfg["modal_app_name"], "code_id": _code_id(), "tag": tag,
+                "tiers": {t: cfg[field] for t, field in
+                          (("cheap", "cheap_gpu"), ("primary", "default_gpu"), ("top", "top_gpu"))},
+                "model_volume": volume, "transfer_volume": volume + "-transfer",
+                "disable_dynamic_vram": bool(cfg.get("disable_dynamic_vram", False)),
+                "scaledown_window": int(cfg.get("scaledown_window", 12)),
+                "worker_timeout_sec": int(cfg.get("worker_timeout_sec", 1200))}
+    return dict(metadata, runtime_id=runtime_identity(metadata))
+
+
 def verify_runtime_health(cfg, health, recovery=False):
     """Compare actual deployment to the current local code and setup settings."""
+    if health.get("app_name") != cfg["modal_app_name"]:
+        raise RuntimeError("Integrated app mismatch")
     expected_volume = cfg["modal_volume_name"]
     if (health.get("model_volume") != expected_volume
             or health.get("transfer_volume") != expected_volume + "-transfer"):
@@ -60,12 +78,7 @@ def verify_runtime_health(cfg, health, recovery=False):
     tag = cfg.get("comfyui_tag_pin") or cfg.get("comfyui_tag")
     if tag and health.get("tag") != tag:
         raise RuntimeError("ComfyUI tag mismatch; redeploy from Modal Setup")
-    expected_id = digest({"code": health["code_id"], "tag": health["tag"],
-                          "gpus": health["tiers"],
-                          "disable_dynamic_vram": health["disable_dynamic_vram"],
-                          "scaledown": health["scaledown_window"],
-                          "timeout": health["worker_timeout_sec"]})
-    if health.get("runtime_id") != expected_id:
+    if health.get("runtime_id") != runtime_identity(health):
         raise RuntimeError("Integrated runtime identity inconsistent")
 
 
@@ -73,7 +86,7 @@ def check_integrated_runtime(cfg, modal_sdk=None):
     _, health = read_runtime_health(cfg, modal_sdk)
     verify_runtime_health(cfg, health)
     # Whitelist only public operational metadata; never log credentials.
-    return {k: health[k] for k in ("code_id", "runtime_id", "tag", "tiers",
+    return {k: health[k] for k in ("app_name", "code_id", "runtime_id", "tag", "tiers",
                                     "model_volume", "transfer_volume",
                                     "disable_dynamic_vram", "scaledown_window",
                                     "worker_timeout_sec")}
@@ -85,8 +98,15 @@ class Client:
         self.modal = modal
         self.cfg = cfg if cfg is not None else config.load_config()
         app = self.cfg["modal_app_name"]
-        self.control, self.health = read_runtime_health(self.cfg, modal)
-        verify_runtime_health(self.cfg, self.health, recovery=recovery)
+        if recovery:
+            self.control, self.health = read_runtime_health(self.cfg, modal)
+            verify_runtime_health(self.cfg, self.health, recovery=True)
+        else:
+            # Reserve validates this exact fingerprint against the deployed
+            # runtime BEFORE staging or spawning. No separate health RPC per job.
+            self.health = expected_runtime(self.cfg)
+            modal_volume.apply_token(self.cfg)
+            self.control = modal.Function.from_name(app, "integrated_control")
         tier = self.cfg.get("gpu_tier")
         if not recovery and tier not in ("cheap", "primary", "top"):
             raise RuntimeError("Select Cheap, Primary or Top in Modal Setup")

@@ -11,7 +11,7 @@ from unittest.mock import patch
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "modal_app"))
-from generation_contract import request_digest, validate  # noqa: E402
+from generation_contract import request_digest, validate, runtime_identity  # noqa: E402
 from tensor_codec import encode, decode  # noqa: E402
 from integrated_control import Coordinator, Busy, LOCK  # noqa: E402
 
@@ -68,6 +68,22 @@ class IntegratedTest(unittest.TestCase):
         different["models"]["unet"] = "../test.safetensors"
         with self.assertRaises(ValueError):
             validate(different)
+
+    def test_init_repeat_is_independent_of_empty_latent_batch(self):
+        manifest, _ = encode(np.zeros((1, 16, 16, 3), dtype=np.float32), "BHWC")
+        r = request(manifest["asset"])
+        r["sampling"]["batch_size"] = 2
+        old_digest = request_digest(r)
+        r["init"]["repeat"] = 4
+        self.assertNotEqual(request_digest(r), old_digest)
+        self.assertEqual(r["sampling"]["batch_size"], 2)
+        r["init"]["repeat"] = 0
+        with self.assertRaises(ValueError):
+            validate(r)
+        disabled = request()
+        disabled["init"]["repeat"] = 4
+        with self.assertRaises(ValueError):
+            validate(disabled)
 
     def test_job_and_cache(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -230,12 +246,15 @@ class RecoveryTest(unittest.TestCase):
                    cheap_gpu="L4", default_gpu="A100", top_gpu="H100",
                    gpu_tier="cheap", disable_dynamic_vram=False,
                    scaledown_window=12, worker_timeout_sec=1200, comfyui_tag="v0.48.2")
-        health = dict(code_id=self.client._code_id(), tag=cfg["comfyui_tag"],
+        health = dict(app_name="mock", code_id=self.client._code_id(), tag=cfg["comfyui_tag"],
                       tiers={"cheap": "L4", "primary": "A100", "top": "H100"},
                       model_volume="models", transfer_volume="models-transfer",
                       disable_dynamic_vram=False, scaledown_window=12, worker_timeout_sec=1200)
-        health["runtime_id"] = self.client.digest({"code": health["code_id"], "tag": health["tag"],
-            "gpus": health["tiers"], "disable_dynamic_vram": False, "scaledown": 12, "timeout": 1200})
+        health["runtime_id"] = runtime_identity(health)
+        self.assertEqual(self.client.expected_runtime(cfg), health)
+        self.assertEqual(self.client.expected_runtime(dict(cfg, gpu_tier="top")), health)
+        self.assertNotEqual(self.client.expected_runtime(dict(cfg, modal_volume_name="other"))["runtime_id"],
+                            health["runtime_id"])
         calls = []
         def remote(action, payload):
             calls.append((action, payload))
@@ -255,6 +274,31 @@ class RecoveryTest(unittest.TestCase):
             self.client.verify_runtime_health(cfg, dict(health, transfer_volume="unrelated"))
         with self.assertRaisesRegex(RuntimeError, "identity inconsistent"):
             self.client.verify_runtime_health(cfg, dict(health, runtime_id="0"*64))
+
+    def test_normal_client_defers_runtime_check_to_reserve(self):
+        cfg = dict(modal_app_name="mock", modal_volume_name="models",
+                   cheap_gpu="L4", default_gpu="A100", top_gpu="H100",
+                   gpu_tier="cheap", comfyui_tag="v0.48.2")
+        calls = []
+        def remote(action, payload):
+            calls.append((action, payload))
+            return {"status": "preparing"}
+        def from_name(app, name):
+            self.assertEqual((app, name), ("mock", "integrated_control"))
+            return types.SimpleNamespace(remote=remote)
+        def volume(name, create_if_missing):
+            self.assertEqual(name, "models-transfer")
+            self.assertFalse(create_if_missing)
+            return object()
+        sdk = types.SimpleNamespace(Function=types.SimpleNamespace(from_name=from_name),
+                                    Volume=types.SimpleNamespace(from_name=volume))
+        with patch.dict(sys.modules, {"modal": sdk}):
+            client = self.client.Client(cfg)
+            self.assertEqual(calls, [])
+            r = request()
+            r["runtime_version"] = client.health["runtime_id"]
+            client.call("reserve", request=r)
+            self.assertEqual(calls, [("reserve", {"request": r})])
 
     def test_local_receipt_does_not_construct_modal_client(self):
         self.cache.save_result(self.jid, self.dg, self.manifest, self.blob)

@@ -22,6 +22,13 @@ def digest(value):
     return hashlib.sha256(canonical(value)).hexdigest()
 
 
+def runtime_identity(metadata):
+    """Same deployment identity on NAS and Modal; tier choice is per request."""
+    return digest({k: metadata[k] for k in (
+        "app_name", "code_id", "tag", "tiers", "model_volume", "transfer_volume",
+        "disable_dynamic_vram", "scaledown_window", "worker_timeout_sec")})
+
+
 def require(condition, name):
     if not condition:
         raise ValueError("Invalid generation field: " + name)
@@ -80,8 +87,11 @@ def validate(request):
             number(snap[k], 0, 2, k)
         number(snap["fidelity"], 0, 1, "fidelity")
     init = request["init"]
-    fields(init, ("enabled",))
+    require(isinstance(init, dict) and set(init) in ({"enabled"}, {"enabled", "repeat"}), "init")
     require(type(init["enabled"]) is bool, "init.enabled")
+    if "repeat" in init:
+        require(init["enabled"], "disabled Init repeat")
+        integer(init["repeat"], 1, 4096, "init.repeat")
     sampling = request["sampling"]
     fields(sampling, ("seed", "steps", "cfg", "sampler", "scheduler", "denoise", "width", "height", "batch_size"))
     integer(sampling["seed"], 0, 2**64-1, "seed")

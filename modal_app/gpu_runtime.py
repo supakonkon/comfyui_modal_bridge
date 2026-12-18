@@ -135,7 +135,7 @@ def generate(nodes, request, read_asset, snapref_class=None, progress=None):
             enc.encode(clip, request["positive"])[0], enc.encode(clip, request["negative"])[0]))
         if request["init"]["enabled"]:
             latent = stage("init_encode", lambda: nodes.VAEEncode().encode(vae, tensor("init_image"))[0])
-            latent = nodes.RepeatLatentBatch().repeat(latent, s["batch_size"])[0]
+            latent = nodes.RepeatLatentBatch().repeat(latent, request["init"].get("repeat", s["batch_size"]))[0]
             mask = tensor("init_mask")
             if mask is not None:
                 latent = nodes.SetLatentNoiseMask().set_mask(latent, mask)[0]

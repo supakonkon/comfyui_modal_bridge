@@ -201,10 +201,10 @@ def integrated_control(action, payload=None):
             # A terminal call is positive evidence that no GPU execution can still be running.
             try:
                 modal.FunctionCall.from_id(job["call_id"]).get(timeout=0)
-            except TimeoutError:
-                pass
             except modal.exception.FunctionTimeoutError:
                 _locked(c.reconcile_terminal, jid, dg, job["call_id"], "failed")
+            except (TimeoutError, modal.exception.TimeoutError):
+                pass
             except modal.exception.InputCancellation:
                 _locked(c.reconcile_terminal, jid, dg, job["call_id"], "cancelled")
             except Exception:

@@ -165,7 +165,8 @@ class Client:
                     # The request may have crossed the network. Observe only; no new ID/spawn.
                     self.cache.status(jid, dg, "unknown")
             timeout = max(180, int(self.cfg.get("worker_timeout_sec", 1200)) + 360)
-            deadline = None
+            deadline = time.monotonic() + timeout
+            last_contact = time.monotonic()
             # Queue wait is not worker execution time. Begin the bound on observed running.
             seen_accept = False
             last_state = None
@@ -174,13 +175,16 @@ class Client:
                 try:
                     job = self.call("status", identity)
                 except Exception:
+                    if time.monotonic() - last_contact >= timeout:
+                        break
                     time.sleep(1.5)
                     continue
+                last_contact = time.monotonic()
                 if not job:
                     time.sleep(1.5)
                     continue
                 state = job["status"]
-                if state == "running" and deadline is None:
+                if state == "running" and last_state != "running":
                     deadline = time.monotonic() + timeout
                 if state in ("unknown", "submitting", "prepared") and deadline is None:
                     # Ambiguous submission must not block the Queue forever.
@@ -201,11 +205,14 @@ class Client:
                         except Exception as exc:
                             print("[modal_bridge] integrated history update deferred:", type(exc).__name__, flush=True)
                     else:
+                        self.cache.mark_history_done(jid, dg)
                         seen_accept = True
                 if state in _TERMINAL:
                     raise RuntimeError("Modal job " + jid + " " + state)
                 if state in ("completed", "received"):
-                    meta = job["result"]
+                    meta = job.get("result")
+                    if meta is None or job.get("result_deleting"):
+                        raise RuntimeError("Previously received result expired; refusing to regenerate job " + jid)
                     if meta["job_id"] != jid or meta["request_digest"] != dg:
                         raise RuntimeError("Modal result identity mismatch")
                     report("fetching")

@@ -168,8 +168,11 @@ class ModalGenerate:
         client = Client()
         if accepted:
             for jid, dg, pids in client.cache.pending_history():
-                accepted(jid, pids)
-                client.cache.mark_history_done(jid, dg)
+                try:
+                    accepted(jid, pids)
+                    client.cache.mark_history_done(jid, dg)
+                except Exception as exc:
+                    print("[modal_bridge] pending history deferred:", type(exc).__name__, flush=True)
         result = client.generate(request, encoded, history=history, accepted=accepted, progress=progress)
         bar.update_absolute(5, 5)
         return (torch.from_numpy(result),)

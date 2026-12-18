@@ -293,8 +293,15 @@ class Coordinator:
                 return (f + recency_weight*r, e["last_used"], aid)
             count = max(0, len(assets)-max_entries)
             victims = sorted((a for a in assets if a not in pinned), key=score)[:count]
-            if not victims:
+            # Retain unreceived results without a TTL. Acknowledged result bytes
+            # can expire; retain the job identity and digest forever.
+            result_victims = [jid for jid, job in state["jobs"].items()
+                              if job["status"] == "received" and job.get("result")
+                              and now - job.get("received_at", now) >= 86400][:20]
+            if not victims and not result_victims:
                 return []
+            for jid in result_victims:
+                state["jobs"][jid]["result_deleting"] = True
             for aid in victims:
                 assets[aid]["deleting"] = True
             self.save(state)
@@ -302,7 +309,16 @@ class Coordinator:
                 p = self.asset_path(aid)
                 if p.exists():
                     shutil.rmtree(p)
+            for jid in result_victims:
+                if not JOB.fullmatch(jid):
+                    raise ValueError("Invalid result job ID in journal")
+                p = self.root / "_integrated_outputs" / jid
+                if p.exists():
+                    shutil.rmtree(p)
             self.volume.commit()
+            for jid in result_victims:
+                state["jobs"][jid].update(result=None, result_gc_at=now)
+                state["jobs"][jid].pop("result_deleting", None)
             for aid in victims:
                 del assets[aid]
             self.save(state)

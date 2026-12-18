@@ -175,4 +175,7 @@ class LocalCache:
                         + recency_weight*2**(-max(0, now-used)/(86400*recency_days)), used, aid)
             victims = [r[0] for r in sorted(candidates, key=score)[:max(0, count-max_entries)]]
             db.executemany("DELETE FROM assets WHERE id=?", ((x,) for x in victims))
+            # Preserve identity, digest and pending history, but do not retain
+            # full generated tensors indefinitely after acknowledged receipt.
+            db.execute("UPDATE jobs SET result_manifest=NULL,result_data=NULL WHERE status='received' AND history_done=1 AND updated<?", (now-30*86400,))
             return victims

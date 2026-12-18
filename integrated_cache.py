@@ -64,7 +64,7 @@ class LocalCache:
         finally:
             db.close()
 
-    def reserve(self, request, encoded, history=(), half_life_days=14, remote=None):
+    def reserve(self, request, encoded, history=(), half_life_days=14, remote=None, refresh_ids=None):
         if not math.isfinite(half_life_days) or half_life_days <= 0:
             raise ValueError("Invalid cache frequency half-life")
         jid, dg = request["job_id"], request_digest(request)
@@ -72,36 +72,50 @@ class LocalCache:
         assets = {a["id"]: a for a in request["assets"].values()}
         if set(encoded) != set(assets):
             raise ValueError("Local assets do not match the request")
+        refresh_ids = set(assets) if refresh_ids is None else set(refresh_ids)
+        if not refresh_ids <= set(assets):
+            raise ValueError("Invalid local cache repair set")
         with self.transaction() as db:
             row = db.execute("SELECT digest,status,remote FROM jobs WHERE id=?", (jid,)).fetchone()
             if row:
                 if row[0] != dg or row[2] != canonical(remote):
                     raise ValueError("Existing local job has a different request digest")
-                return row[1]
-            db.execute("INSERT INTO jobs(id,digest,status,created,updated,request,history,remote) VALUES (?,?,?,?,?,?,?,?)",
-                       (jid, dg, "preparing", now, now, canonical(request), canonical(list(history)), canonical(remote)))
+                if row[1] in TERMINAL:
+                    return row[1]
+            else:
+                db.execute("INSERT INTO jobs(id,digest,status,created,updated,request,history,remote) VALUES (?,?,?,?,?,?,?,?)",
+                           (jid, dg, "preparing", now, now, canonical(request), canonical(list(history)), canonical(remote)))
             for aid, descriptor in assets.items():
                 manifest, blob = encoded[aid]
                 if manifest["asset"] != descriptor:
                     raise ValueError("Local asset descriptor mismatch")
-                existing = db.execute("SELECT manifest,frequency,score_at,data FROM assets WHERE id=?", (aid,)).fetchone()
+                existing = db.execute("SELECT manifest,frequency,score_at FROM assets WHERE id=?", (aid,)).fetchone()
                 if existing:
-                    old = json.loads(existing[0])
-                    if old["asset"] != descriptor:
-                        raise ValueError("Existing local asset descriptor mismatch")
-                    if (len(existing[3]) != old["byte_length"]
-                            or hashlib.sha256(existing[3]).hexdigest() != old["sha256"]):
-                        # The current Queue already supplied the original tensor.
-                        # Repair derived cache bytes, not the source image.
+                    if aid in refresh_ids:
+                        # Only misses or known corrupt derived objects are re-encoded.
                         db.execute("UPDATE assets SET manifest=?,data=? WHERE id=?",
                                    (canonical(manifest), blob, aid))
-                    f = existing[1] * 2**(-max(0, now-existing[2])/(86400*half_life_days)) + 1
-                    db.execute("UPDATE assets SET frequency=?,score_at=?,last_used=? WHERE id=?", (f, now, now, aid))
+                    elif json.loads(existing[0])["asset"] != descriptor:
+                        raise ValueError("Existing local asset descriptor mismatch")
+                    if row is None:
+                        f = existing[1] * 2**(-max(0, now-existing[2])/(86400*half_life_days)) + 1
+                        db.execute("UPDATE assets SET frequency=?,score_at=?,last_used=? WHERE id=?", (f, now, now, aid))
                 else:
                     db.execute("INSERT INTO assets VALUES (?,?,?,?,?,?)",
                                (aid, canonical(manifest), blob, 1.0, now, now))
-                db.execute("INSERT INTO pins VALUES (?,?)", (jid, aid))
-        return "preparing"
+                db.execute("INSERT OR IGNORE INTO pins VALUES (?,?)", (jid, aid))
+        return row[1] if row else "preparing"
+
+    def cached_asset(self, descriptor):
+        """Return an intact encoded payload or signal that the live tensor must be packed."""
+        try:
+            manifest, data = self.asset(descriptor["id"])
+            if (manifest["asset"] == descriptor and len(data) == manifest["byte_length"]
+                    and hashlib.sha256(data).hexdigest() == manifest["sha256"]):
+                return manifest, data
+        except (KeyError, TypeError, ValueError):
+            pass
+        return None
 
     def asset(self, aid):
         with self.transaction() as db:

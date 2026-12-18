@@ -13,10 +13,13 @@ DTYPES = {"float16": "<f2", "float32": "<f4", "float64": "<f8"}
 
 
 def logical_id(meta, raw):
-    return hashlib.sha256(canonical(meta) + b"\0" + raw).hexdigest()
+    h = hashlib.sha256(canonical(meta) + b"\0")
+    h.update(raw)
+    return h.hexdigest()
 
 
-def encode(array, layout, codec="auto"):
+def identify(array, layout):
+    """Canonical content identity before choosing any compression codec."""
     a = np.asarray(array)
     require(a.dtype.name in DTYPES, "tensor dtype")
     require((layout == "BHWC" and a.ndim == 4 and a.shape[-1] == 3)
@@ -27,6 +30,16 @@ def encode(array, layout, codec="auto"):
     meta = dict(version=1, dtype=a.dtype.name, shape=list(a.shape),
                 layout=layout, byte_order="little", byte_length=len(raw))
     asset = dict(id=logical_id(meta, raw), dtype=meta["dtype"], shape=meta["shape"], layout=layout)
+    return asset, raw
+
+
+def encode(array, layout, codec="auto"):
+    asset, raw = identify(array, layout)
+    return encode_raw(asset, raw, codec)
+
+
+def encode_raw(asset, raw, codec="auto"):
+    """Pack bytes already canonicalized by identify()."""
     require(codec in ("auto", "raw", "deflate", "zstd", "lz4"), "codec")
     if codec == "auto":
         try:

@@ -11,7 +11,7 @@ import uuid
 from . import config, local_nodes, modal_volume
 from .integrated_cache import LocalCache
 from .modal_app.generation_contract import digest, request_digest, required_models, SNAPREF_FILES, SOCKETS, runtime_identity
-from .modal_app.tensor_codec import encode
+from .modal_app.tensor_codec import identify, encode_raw
 
 HERE = Path(__file__).resolve().parent
 SOURCES = ("generation_contract", "tensor_codec", "integrated_control", "gpu_runtime", "integrated_service")
@@ -152,13 +152,13 @@ class Client:
                     if snapref_hashes() != request["snapref"]["source_hashes"]:
                         raise RuntimeError("SnapRef changed during preparation")
 
-    def _prepare_assets(self, missing, identity):
+    def _prepare_assets(self, missing, identity, encoded):
         staged = []
         payload_bytes = 0
         if missing:
             with self.volume.batch_upload() as batch:
                 for aid in missing:
-                    manifest, blob = self.cache.asset(aid)
+                    manifest, blob = encoded[aid]
                     upload = uuid.uuid4().hex + uuid.uuid4().hex
                     batch.put_file(io.BytesIO(blob), "/_staging/" + upload + "/data")
                     staged.append({"upload_id": upload, "manifest": manifest})
@@ -241,17 +241,21 @@ class Client:
             return client._receive(jid, dg, remote)
         raise RuntimeError("Existing job " + jid + " is " + state + "; recovery never submits GPU work")
 
-    def generate(self, request, encoded, history=(), accepted=None, progress=None, started_at=None):
+    def generate(self, request, encoded, history=(), accepted=None, progress=None,
+                 started_at=None, refresh_ids=None):
         from comfy.model_management import throw_exception_if_processing_interrupted
         from comfy.model_management import InterruptProcessingException
         started_at = time.monotonic() if started_at is None else started_at
-        trace = {"asset_hits": None, "asset_misses": None, "upload_payload_bytes": None}
+        trace = {"asset_hits": None, "asset_misses": None, "upload_payload_bytes": None,
+                 "nas_asset_hits": len(encoded) - len(refresh_ids) if refresh_ids is not None else None,
+                 "nas_asset_misses": len(refresh_ids) if refresh_ids is not None else None}
         request["runtime_version"] = self.health["runtime_id"]
         request["gpu_tier"] = self.tier
         dg, jid = request_digest(request), request["job_id"]
         identity = dict(job_id=jid, digest=dg)
         self.cache.reserve(request, encoded, history,
-                           float(self.cfg.get("asset_cache_frequency_half_life_days", 14)), self.remote_identity)
+                           float(self.cfg.get("asset_cache_frequency_half_life_days", 14)), self.remote_identity,
+                           refresh_ids=refresh_ids)
         print("[modal_bridge] integrated job:", jid, flush=True)
         result = self.cache.result(jid, dg)
         if result is not None:
@@ -277,7 +281,7 @@ class Client:
             if state == "preparing":
                 owned_preparation = bool(job.get("new"))
                 self.prepare_models(request)
-                prepared, payload_bytes = self._prepare_assets(job["missing"], identity)
+                prepared, payload_bytes = self._prepare_assets(job["missing"], identity, encoded)
                 state = prepared["status"]
                 owned_preparation = False
                 trace.update(asset_hits=len(job["assets"]) - len(job["missing"]),
@@ -374,14 +378,20 @@ class Client:
             raise
 
 
-def encode_inputs(values):
-    descriptors, encoded = {}, {}
+def encode_inputs(values, cache):
+    descriptors, encoded, refresh_ids = {}, {}, set()
     for socket in SOCKETS:
         value = values.get(socket)
         if value is None:
             continue
-        manifest, data = encode(value.detach().cpu().numpy(), "BHW" if socket == "init_mask" else "BHWC")
-        asset = manifest["asset"]
+        asset, raw = identify(value.detach().cpu().numpy(), "BHW" if socket == "init_mask" else "BHWC")
+        aid = asset["id"]
         descriptors[socket] = asset
-        encoded.setdefault(asset["id"], (manifest, data))
-    return descriptors, encoded
+        if aid in encoded:
+            continue
+        cached = cache.cached_asset(asset)
+        if cached is None:
+            cached = encode_raw(asset, raw)
+            refresh_ids.add(aid)
+        encoded[aid] = cached
+    return descriptors, encoded, refresh_ids

@@ -151,6 +151,30 @@ class IntegratedTest(unittest.TestCase):
             self.assertEqual(path.read_bytes(), blob)
             self.assertTrue(c.begin_spawn(r["job_id"], dg))
 
+    def test_full_batch_is_validated_before_publishing_any_asset(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            c = Coordinator(root, Volume(), Dict())
+            image, image_blob = encode(np.zeros((1, 16, 16, 3), dtype=np.float32), "BHWC")
+            mask, mask_blob = encode(np.zeros((1, 16, 16), dtype=np.float32), "BHW")
+            r = request(image["asset"])
+            r["assets"]["init_mask"] = mask["asset"]
+            jid, dg = r["job_id"], request_digest(r)
+            c.reserve(r)
+            staged = []
+            for upload, manifest, blob in (("c"*64, image, image_blob), ("d"*64, mask, mask_blob + b"bad")):
+                path = root / "_staging" / upload
+                path.mkdir(parents=True)
+                (path / "data").write_bytes(blob)
+                staged.append({"upload_id": upload, "manifest": manifest})
+            self.assertIn("error", c.prepare(jid, dg, staged=staged))
+            self.assertFalse(c.asset_path(image["asset"]["id"]).exists())
+            self.assertEqual(c.status(jid, dg)["status"], "preparing")
+            self.assertFalse(c.begin_spawn(jid, dg))
+            (root / "_staging" / ("d"*64) / "data").write_bytes(mask_blob)
+            self.assertEqual(c.prepare(jid, dg, staged=staged)["status"], "prepared")
+            self.assertTrue(c.begin_spawn(jid, dg))
+
     def test_terminal_status_does_not_discard_late_committed_result(self):
         with tempfile.TemporaryDirectory() as temp:
             c = Coordinator(temp, Volume(), Dict())
@@ -284,6 +308,35 @@ class RecoveryTest(unittest.TestCase):
         for k in list(sys.modules):
             if k == name or k.startswith(name + "."):
                 del sys.modules[k]
+
+    def test_nas_reuses_encoded_tensor_and_repairs_corrupt_cache_without_recounting_job(self):
+        class Tensor:
+            def detach(self):
+                return self
+            def cpu(self):
+                return self
+            def numpy(self):
+                return np.zeros((1, 16, 16, 3), dtype=np.float32)
+        values = {"init_image": Tensor(), "character": Tensor()}
+        assets, encoded, refresh = self.client.encode_inputs(values, self.cache)
+        aid = assets["init_image"]["id"]
+        self.assertEqual(assets["character"], assets["init_image"])
+        self.assertEqual(refresh, {aid})
+        r = request(assets["init_image"])
+        r["job_id"] = "e"*64
+        self.cache.reserve(r, encoded, remote=self.remote, refresh_ids=refresh)
+        with patch.object(self.client, "encode_raw", side_effect=AssertionError("recompression on hit")):
+            _, reused, refresh = self.client.encode_inputs(values, self.cache)
+        self.assertEqual(reused, encoded)
+        self.assertEqual(refresh, set())
+        with self.cache.transaction() as db:
+            db.execute("UPDATE assets SET data=? WHERE id=?", (b"corrupt", aid))
+        _, repaired, refresh = self.client.encode_inputs(values, self.cache)
+        self.assertEqual(refresh, {aid})
+        self.cache.reserve(r, repaired, remote=self.remote, refresh_ids=refresh)
+        self.assertEqual(self.cache.cached_asset(assets["init_image"]), encoded[aid])
+        with self.cache.transaction() as db:
+            self.assertEqual(db.execute("SELECT frequency FROM assets WHERE id=?", (aid,)).fetchone()[0], 1.0)
 
     def test_model_selection_never_combines_exclusive_lora_and_snapref(self):
         # Import the actual node without CUDA/ComfyUI; only the pure selection

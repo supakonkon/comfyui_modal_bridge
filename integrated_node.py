@@ -179,7 +179,8 @@ class ModalGenerate:
         for name in SOCKETS:
             if (name in SOCKETS[:4] and snap_on) or (name in SOCKETS[4:] and init_on):
                 values[name] = _images(kwargs.get(name))
-        assets, encoded = encode_inputs(values)
+        client = Client()
+        assets, encoded, refresh_ids = encode_inputs(values, client.cache)
         has_refs = any(name in assets for name in SOCKETS[:4])
         snap = dict(enabled=snap_on, adapter=val("adapter") if snap_on else "none",
                     character_mode=val("character_mode") if snap_on else "Character",
@@ -217,7 +218,6 @@ class ModalGenerate:
                     browser.record_history(pids, "modal:" + jid)
         elif any(n.get("class_type") == "DanbooruBrowser" for n in _one(dynprompt, "dynprompt").get_original_prompt().values()):
             raise RuntimeError("Danbooru Browser needs integrated history support; update the companion node")
-        client = Client()
         if accepted:
             for jid, dg, pids in client.cache.pending_history():
                 try:
@@ -226,7 +226,7 @@ class ModalGenerate:
                 except Exception as exc:
                     print("[modal_bridge] pending history deferred:", type(exc).__name__, flush=True)
         result = client.generate(request, encoded, history=history, accepted=accepted,
-                                 progress=progress, started_at=started_at)
+                                 progress=progress, started_at=started_at, refresh_ids=refresh_ids)
         bar.update_absolute(5, 5)
         return (torch.from_numpy(result),)
 

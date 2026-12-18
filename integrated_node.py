@@ -178,5 +178,30 @@ class ModalGenerate:
         return (torch.from_numpy(result),)
 
 
-NODE_CLASS_MAPPINGS = {"ModalGenerate": ModalGenerate, "ModalLoRA": ModalLoRA}
-NODE_DISPLAY_NAME_MAPPINGS = {"ModalGenerate": "Modal Generate", "ModalLoRA": "Modal LoRA"}
+class ModalRecover:
+    """Recover a previous result via Queue without executing its generation graph."""
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"job_id": ("STRING", {"default": ""})}}
+
+    RETURN_TYPES = ("IMAGE",)
+    FUNCTION = "recover"
+    CATEGORY = "Modal Bridge"
+
+    @classmethod
+    def IS_CHANGED(cls, **kwargs):
+        return float("nan")
+
+    def recover(self, job_id):
+        import nodes
+        browser = nodes.NODE_CLASS_MAPPINGS.get("DanbooruBrowser")
+        accepted = None
+        if browser is not None and hasattr(browser, "record_history"):
+            def accepted(jid, pids):
+                if pids:
+                    browser.record_history(pids, "modal:" + jid)
+        return (torch.from_numpy(Client.recover(job_id.strip(), accepted=accepted)),)
+
+
+NODE_CLASS_MAPPINGS = {"ModalGenerate": ModalGenerate, "ModalLoRA": ModalLoRA, "ModalRecover": ModalRecover}
+NODE_DISPLAY_NAME_MAPPINGS = {"ModalGenerate": "Modal Generate", "ModalLoRA": "Modal LoRA", "ModalRecover": "Modal Recover Result"}

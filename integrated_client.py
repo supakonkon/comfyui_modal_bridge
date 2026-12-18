@@ -29,7 +29,7 @@ def snapref_hashes():
 
 
 class Client:
-    def __init__(self, cfg=None):
+    def __init__(self, cfg=None, recovery=False):
         import modal
         self.modal = modal
         self.cfg = cfg if cfg is not None else config.load_config()
@@ -37,28 +37,30 @@ class Client:
         app = self.cfg["modal_app_name"]
         self.control = modal.Function.from_name(app, "integrated_control")
         self.health = self.control.remote("health", {})
-        if self.health["code_id"] != _code_id():
+        if not recovery and self.health["code_id"] != _code_id():
             raise RuntimeError("Integrated runtime differs from NAS; redeploy from Modal Setup")
         if self.health["model_volume"] != self.cfg["modal_volume_name"]:
             raise RuntimeError("Integrated Model Volume mismatch")
         tier = self.cfg.get("gpu_tier")
-        if tier not in ("cheap", "primary", "top"):
+        if not recovery and tier not in ("cheap", "primary", "top"):
             raise RuntimeError("Select Cheap, Primary or Top in Modal Setup")
         for t, field in (("cheap", "cheap_gpu"), ("primary", "default_gpu"), ("top", "top_gpu")):
-            if self.health["tiers"][t] != self.cfg[field]:
+            if not recovery and self.health["tiers"][t] != self.cfg[field]:
                 raise RuntimeError("GPU setting changed; redeploy from Modal Setup")
-        if (bool(self.cfg.get("disable_dynamic_vram", False)) != self.health["disable_dynamic_vram"]
+        if not recovery and (bool(self.cfg.get("disable_dynamic_vram", False)) != self.health["disable_dynamic_vram"]
                 or int(self.cfg.get("scaledown_window", 12)) != self.health["scaledown_window"]
                 or int(self.cfg.get("worker_timeout_sec", 1200)) != self.health["worker_timeout_sec"]):
             raise RuntimeError("Runtime setting changed; redeploy from Modal Setup")
         tag = self.cfg.get("comfyui_tag_pin") or self.cfg.get("comfyui_tag")
-        if tag and self.health["tag"] != tag:
+        if not recovery and tag and self.health["tag"] != tag:
             raise RuntimeError("ComfyUI tag mismatch; redeploy from Modal Setup")
-        if self.cfg.get("use_sage_attention"):
+        if not recovery and self.cfg.get("use_sage_attention"):
             raise RuntimeError("Pure runtime does not install SageAttention; disable that setting")
         self.tier = tier
         self.volume = modal.Volume.from_name(self.health["transfer_volume"], create_if_missing=False)
         self.cache = LocalCache(config._config_path().parent / "integrated")
+        self.remote_identity = {"app": app, "workspace": self.cfg.get("modal_workspace", ""),
+                                "volume": self.health["transfer_volume"]}
 
     def call(self, action, identity=None, **kwargs):
         data = dict(identity or {}, **kwargs)
@@ -122,6 +124,70 @@ class Client:
         except Exception as exc:
             print("[modal_bridge] integrated cache GC deferred:", type(exc).__name__, flush=True)
 
+    def _record_acceptance(self, jid, dg, history, accepted):
+        if self.cache.history_done(jid, dg):
+            return
+        if history and accepted is None:
+            return
+        try:
+            if accepted:
+                accepted(jid, history)
+            self.cache.mark_history_done(jid, dg)
+        except Exception as exc:
+            print("[modal_bridge] integrated history update deferred:", type(exc).__name__, flush=True)
+
+    def _receive(self, jid, dg, job):
+        identity = dict(job_id=jid, digest=dg)
+        meta = job.get("result")
+        if meta is None or job.get("result_deleting"):
+            raise RuntimeError("Previously received result expired; refusing to regenerate job " + jid)
+        if meta["job_id"] != jid or meta["request_digest"] != dg:
+            raise RuntimeError("Modal result identity mismatch")
+        blob = b"".join(self.volume.read_file("/_integrated_outputs/" + jid + "/data"))
+        result = self.cache.save_result(jid, dg, meta["manifest"], blob)
+        try:
+            if self.call("ack", identity):
+                self.cache.status(jid, dg, "received")
+        except Exception:
+            print("[modal_bridge] result saved; ACK pending", flush=True)
+        return result
+
+    @classmethod
+    def recover(cls, jid, accepted=None):
+        """Observe and receive an existing job. Never reserve, prepare or spawn."""
+        import re
+        if not isinstance(jid, str) or not re.fullmatch(r"[0-9a-f]{64}", jid):
+            raise ValueError("Enter the existing integrated job ID")
+        cache = LocalCache(config._config_path().parent / "integrated")
+        job = cache.lookup(jid)
+        dg = job["digest"]
+        result = cache.result(jid, dg)
+        if result is not None and job["status"] == "received":
+            if not cache.history_done(jid, dg) and (accepted or not job["history"]):
+                if accepted:
+                    accepted(jid, job["history"])
+                cache.mark_history_done(jid, dg)
+            return result
+        client = cls(recovery=True)
+        if client.remote_identity != job["remote"]:
+            raise RuntimeError("Recovery requires the original Modal app and Transfer Volume")
+        identity = dict(job_id=jid, digest=dg)
+        if result is not None:
+            if client.call("ack", identity):
+                cache.status(jid, dg, "received")
+            client._record_acceptance(jid, dg, job["history"], accepted)
+            return result
+        remote = client.call("status", identity)
+        if not remote:
+            raise RuntimeError("Existing job is not visible on Modal; no job submitted")
+        state = remote["status"]
+        cache.status(jid, dg, state)
+        if state in ("queued", "running", "completed", "received") or remote.get("call_id"):
+            client._record_acceptance(jid, dg, job["history"], accepted)
+        if state in ("completed", "received"):
+            return client._receive(jid, dg, remote)
+        raise RuntimeError("Existing job " + jid + " is " + state + "; recovery never submits GPU work")
+
     def generate(self, request, encoded, history=(), accepted=None, progress=None):
         from comfy.model_management import throw_exception_if_processing_interrupted
         from comfy.model_management import InterruptProcessingException
@@ -130,7 +196,8 @@ class Client:
         dg, jid = request_digest(request), request["job_id"]
         identity = dict(job_id=jid, digest=dg)
         self.cache.reserve(request, encoded, history,
-                           float(self.cfg.get("asset_cache_frequency_half_life_days", 14)))
+                           float(self.cfg.get("asset_cache_frequency_half_life_days", 14)), self.remote_identity)
+        print("[modal_bridge] integrated job:", jid, flush=True)
         result = self.cache.result(jid, dg)
         if result is not None:
             if accepted and not self.cache.history_done(jid, dg):
@@ -209,19 +276,8 @@ class Client:
                 if state in _TERMINAL:
                     raise RuntimeError("Modal job " + jid + " " + state)
                 if state in ("completed", "received"):
-                    meta = job.get("result")
-                    if meta is None or job.get("result_deleting"):
-                        raise RuntimeError("Previously received result expired; refusing to regenerate job " + jid)
-                    if meta["job_id"] != jid or meta["request_digest"] != dg:
-                        raise RuntimeError("Modal result identity mismatch")
                     report("fetching")
-                    blob = b"".join(self.volume.read_file("/_integrated_outputs/" + jid + "/data"))
-                    result = self.cache.save_result(jid, dg, meta["manifest"], blob)
-                    try:
-                        if self.call("ack", identity):
-                            self.cache.status(jid, dg, "received")
-                    except Exception:
-                        print("[modal_bridge] result saved; ACK pending", flush=True)
+                    result = self._receive(jid, dg, job)
                     self._gc()
                     return result
                 time.sleep(max(0.5, float(self.cfg.get("poll_interval_sec", 1.5))))

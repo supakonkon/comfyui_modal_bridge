@@ -37,8 +37,11 @@ class LocalCache:
                 request BLOB NOT NULL, history BLOB,
                 result_manifest BLOB, result_data BLOB, history_done INTEGER NOT NULL DEFAULT 0
             )""")
-            if "history_done" not in {r[1] for r in db.execute("PRAGMA table_info(jobs)")}:
+            columns = {r[1] for r in db.execute("PRAGMA table_info(jobs)")}
+            if "history_done" not in columns:
                 db.execute("ALTER TABLE jobs ADD COLUMN history_done INTEGER NOT NULL DEFAULT 0")
+            if "remote" not in columns:
+                db.execute("ALTER TABLE jobs ADD COLUMN remote BLOB")
             db.execute("""CREATE TABLE IF NOT EXISTS pins (
                 job TEXT NOT NULL, asset TEXT NOT NULL, PRIMARY KEY(job, asset),
                 FOREIGN KEY(job) REFERENCES jobs(id),
@@ -60,7 +63,7 @@ class LocalCache:
         finally:
             db.close()
 
-    def reserve(self, request, encoded, history=(), half_life_days=14):
+    def reserve(self, request, encoded, history=(), half_life_days=14, remote=None):
         if not math.isfinite(half_life_days) or half_life_days <= 0:
             raise ValueError("Invalid cache frequency half-life")
         jid, dg = request["job_id"], request_digest(request)
@@ -69,13 +72,13 @@ class LocalCache:
         if set(encoded) != set(assets):
             raise ValueError("Local assets do not match the request")
         with self.transaction() as db:
-            row = db.execute("SELECT digest,status FROM jobs WHERE id=?", (jid,)).fetchone()
+            row = db.execute("SELECT digest,status,remote FROM jobs WHERE id=?", (jid,)).fetchone()
             if row:
-                if row[0] != dg:
+                if row[0] != dg or row[2] != canonical(remote):
                     raise ValueError("Existing local job has a different request digest")
                 return row[1]
-            db.execute("INSERT INTO jobs(id,digest,status,created,updated,request,history) VALUES (?,?,?,?,?,?,?)",
-                       (jid, dg, "preparing", now, now, canonical(request), canonical(list(history))))
+            db.execute("INSERT INTO jobs(id,digest,status,created,updated,request,history,remote) VALUES (?,?,?,?,?,?,?,?)",
+                       (jid, dg, "preparing", now, now, canonical(request), canonical(list(history)), canonical(remote)))
             for aid, descriptor in assets.items():
                 manifest, blob = encoded[aid]
                 if manifest["asset"] != descriptor:
@@ -112,6 +115,15 @@ class LocalCache:
             if status in TERMINAL:
                 db.execute("DELETE FROM pins WHERE job=?", (jid,))
             return status
+
+    def lookup(self, jid):
+        """Lookup a previously reserved identity; recovery never reserves new jobs."""
+        with self.transaction() as db:
+            row = db.execute("SELECT digest,status,history,remote FROM jobs WHERE id=?", (jid,)).fetchone()
+            if row is None:
+                raise ValueError("Unknown local job ID")
+            return dict(digest=row[0], status=row[1], history=json.loads(row[2]),
+                        remote=json.loads(row[3]) if row[3] is not None else None)
 
     def history(self, jid, dg):
         with self.transaction() as db:

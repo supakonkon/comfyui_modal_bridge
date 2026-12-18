@@ -9,11 +9,12 @@ sudo unshare --net -- bash -c '
   ip link set lo up
   test "$(ip -o link show | wc -l)" -eq 1
   test -z "$(ip route show default)"
+  test -z "$(ip -6 route show default)"
   home="$(mktemp -d)"
   trap '"'"'rm -rf "$home"'"'"' EXIT
   chown "$SUDO_UID:$SUDO_GID" "$home"
   setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
-    env -i HOME="$home" PATH="/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 \
+    env -i HOME="$home" PATH="$(dirname "$1"):/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 \
     MODAL_SERVER_URL=http://127.0.0.1:9 MODAL_CONFIG_PATH=/dev/null \
     MODAL_TOKEN_ID=ak-test-no-network MODAL_TOKEN_SECRET=as-test-no-network \
     "$@"

@@ -343,6 +343,59 @@ async def _sample_part_size(job_id: str, part: Path, total: int, label: str,
         raise
 
 
+_DAILY_FILENAME_CLAIMS = {}
+
+
+def _stamp_output_seeds(prompt: dict) -> None:
+    """Mark standard image output prefixes with the actual submitted sampler seed."""
+    sampler_classes = {"KSampler", "KSamplerAdvanced", "RandomNoise", "RandomNoiseAdv",
+                       "SamplerCustom", "SamplerCustomAdvanced"}
+    for node_id, node in prompt.items():
+        if not isinstance(node, dict) or node.get("class_type") != "SaveImage":
+            continue
+        ins = node.get("inputs")
+        if not isinstance(ins, dict) or not isinstance(ins.get("filename_prefix"), str):
+            continue
+        todo, visited, seeds = [str(node_id)], set(), set()
+        unresolved = False
+        models = set()
+        while todo:
+            key = todo.pop()
+            if key in visited:
+                continue
+            visited.add(key)
+            n = prompt.get(key)
+            if not isinstance(n, dict) or not isinstance(n.get("inputs"), dict):
+                continue
+            inputs = n["inputs"]
+            cls = n.get("class_type")
+            if cls in sampler_classes:
+                for field in ("seed", "noise_seed"):
+                    if field not in inputs:
+                        continue
+                    value = inputs[field]
+                    if type(value) is int and 0 <= value < 2**64:
+                        seeds.add(value)
+                    else:
+                        unresolved = True
+            if cls in {"CheckpointLoaderSimple", "CheckpointLoader", "UNETLoader", "DiffusionModelLoader"}:
+                for field in ("ckpt_name", "unet_name", "model_name"):
+                    value = inputs.get(field)
+                    if isinstance(value, str) and value:
+                        models.add(Path(value.replace("\\", "/")).stem)
+            for value in inputs.values():
+                if isinstance(value, list) and len(value) == 2 and isinstance(value[0], (str, int)) and type(value[1]) is int:
+                    parent = str(value[0])
+                    if parent in prompt:
+                        todo.append(parent)
+        seed = ("unknown" if unresolved or not seeds else str(next(iter(seeds)))
+                if len(seeds) == 1 else "multi")
+        prefix = ins["filename_prefix"]
+        if prefix.strip() in {"", "ComfyUI"} and len(models) == 1:
+            prefix = next(iter(models))
+        ins["filename_prefix"] = f"{prefix or 'output'}__mbseed_{seed}"
+
+
 async def _write_results(final: dict, job_id: str, subfolder: str, cfg: dict) -> list:
     """Write returned outputs to output/YYYY-MM-DD/ (JST).
     每个产物二选一:小文件 data_base64(解码落盘);大文件 volume_path(从 Volume 直连下载落盘)。
@@ -361,17 +414,49 @@ async def _write_results(final: dict, job_id: str, subfolder: str, cfg: dict) ->
     outputs, seen = [], set()
     pending_cleanup = set()
 
-    def daily_filename(raw: str, index: int) -> str:
-        # Stable across retries; distinct jobs and output indices never share a name.
+    def daily_filename(raw: str, index: int, source: str) -> str:
+        # Real fetch_result requires completed_at. For direct internal callers
+        # without it retain the deterministic pre-migration fallback.
+        if final.get("completed_at") is None:
+            p = Path(Path(raw).name)
+            tag = f"_Modal_{job_id}_{index:03d}"
+            budget = 240 - len((tag + p.suffix).encode("utf-8"))
+            if budget < 1:
+                raise ValueError("output filename too long")
+            stem = p.stem.encode("utf-8")[:budget].decode("utf-8", errors="ignore") or "output"
+            return f"{stem}{tag}{p.suffix}"
+        stamp = datetime.fromtimestamp(float(final["completed_at"]),
+                                       timezone(timedelta(hours=9))).strftime("%H%M%S")
         p = Path(Path(raw).name)
-        suffix = p.suffix
-        tag = f"_Modal_{job_id}_{index:03d}"
-        # Reserve room for the temporary .part suffix on filesystems with NAME_MAX=255.
-        budget = 240 - len((tag + suffix).encode("utf-8"))
-        if budget < 1:
-            raise ValueError("output filename too long")
-        stem = p.stem.encode("utf-8")[:budget].decode("utf-8", errors="ignore") or "output"
-        return f"{stem}{tag}{suffix}"
+        stem = re.sub(r"_\d{5,}_?$", "", p.stem)
+        match = re.fullmatch(r"(.*)__mbseed_(\d+|unknown|multi)", stem)
+        label, seed = match.groups() if match else (stem, "unknown")
+        label = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", label).strip(" .") or "output"
+        owner = (job_id, source)
+        existing = {entry.name for entry in out_dir.iterdir()}
+        first_free = None
+        for n in range(index, index + 1000):
+            tail = f"_{stamp}_{seed}_{n:03d}{p.suffix}"
+            budget = 240 - len(tail.encode("utf-8"))
+            if budget < 1:
+                raise ValueError("output filename too long")
+            model = label.encode("utf-8")[:budget].decode("utf-8", errors="ignore") or "output"
+            name = model + tail
+            local = out_dir / name
+            claim = _DAILY_FILENAME_CLAIMS.get(local)
+            if claim is not None and claim != owner:
+                continue
+            if name in existing and not local.is_symlink() and receipts.completed_size(source, local) is not None:
+                _DAILY_FILENAME_CLAIMS[local] = owner
+                return name
+            if first_free is None and name not in existing and name + ".part" not in existing:
+                first_free = (name, local)
+        if first_free is None:
+            raise RuntimeError("no free output filename")
+        name, local = first_free
+        local.resolve().relative_to(out_root)
+        _DAILY_FILENAME_CLAIMS[local] = owner
+        return name
 
     receipts = ResultReceipts(cfg_mod._config_path().parent / "download_receipts", [
         cfg.get("modal_endpoint_base"), cfg.get("modal_volume_name"),
@@ -426,7 +511,8 @@ async def _write_results(final: dict, job_id: str, subfolder: str, cfg: dict) ->
             b64 = img.get("data_base64")
             if not vp and not b64:
                 continue
-            fn = daily_filename(_dedup(Path(img.get("filename") or "output.png").name), len(outputs) + 1)
+            source = vp or f"inline:{len(outputs) + 1}"
+            fn = daily_filename(_dedup(Path(img.get("filename") or "output.png").name), len(outputs) + 1, source)
             local = out_dir / fn
             local.resolve().relative_to(out_root)
             local.with_name(local.name + ".part").resolve().relative_to(out_root)
@@ -482,6 +568,7 @@ async def _write_results(final: dict, job_id: str, subfolder: str, cfg: dict) ->
                 # 几十 MB 的内联产物照样卡住整个 ComfyUI(深度 review)。
                 size = await asyncio.to_thread(
                     lambda _p=local, _b=b64: _atomic_write(_p, base64.b64decode(_b)))
+                receipts.record(source, local)
                 _fetch_progress_set(job_id, stage="decode", label=fn, done=size, total=size)
             outputs.append({"filename": fn, "subfolder": subfolder,
                             "type": "output", "size_bytes": size,
@@ -496,12 +583,13 @@ async def _write_results(final: dict, job_id: str, subfolder: str, cfg: dict) ->
         return outputs
 
     # 单图回退
-    fn = daily_filename(Path(final.get("filename") or "output.png").name, 1)
+    fn = daily_filename(Path(final.get("filename") or "output.png").name, 1, "fallback:1")
     (out_dir / fn).resolve().relative_to(out_root)
     b64 = final.get("data_base64")
     image_url = final.get("image_url")
     if b64:
         size = await asyncio.to_thread(lambda: _atomic_write(out_dir / fn, base64.b64decode(b64)))
+        receipts.record("fallback:1", out_dir / fn)
         outputs.append({"filename": fn, "subfolder": subfolder,
                         "type": "output", "size_bytes": size})
     elif image_url:
@@ -511,6 +599,7 @@ async def _write_results(final: dict, job_id: str, subfolder: str, cfg: dict) ->
                     raise RuntimeError(f"download {image_url} failed: {r.status}")
                 data = await r.read()
         size = await asyncio.to_thread(_atomic_write, out_dir / fn, data)
+        receipts.record("fallback:1", out_dir / fn)
         outputs.append({"filename": fn, "subfolder": subfolder,
                         "type": "output", "size_bytes": size, "source_url": image_url})
     return outputs
@@ -520,6 +609,9 @@ async def _fetch_job(final: dict, job_id: str, subfolder: str, cfg: dict) -> lis
     try:
         return await _write_results(final, job_id, subfolder, cfg)
     finally:
+        for path, owner in list(_DAILY_FILENAME_CLAIMS.items()):
+            if owner[0] == job_id:
+                _DAILY_FILENAME_CLAIMS.pop(path, None)
         _FETCH_PROGRESS.pop(job_id, None)
 
 
@@ -1463,6 +1555,7 @@ def _setup_routes():
             return web.json_response({"error": "prompt (object) required"}, status=400)
         if any(isinstance(n, dict) and n.get("class_type") in {"ModalGenerate", "ModalLoRA", "ModalModelChoice", "ModalRecover"} for n in prompt.values()):
             return web.json_response({"error": "Integrated Modal nodes must run via standard Queue, not RunModal"}, status=400)
+        _stamp_output_seeds(prompt)
         # 契约 D2(2026-10-05 深度 review 第二轮):调用方可以自带 job_id(幂等键)。MCP 本地模式靠它在
         # 自己这一跳超时 / 断线时也能交还一个可查的 id —— 以前 id 只在 submit_job 里生成,MCP 等不到
         # 响应就什么都拿不到,agent 只能重交,云端多一个孤儿任务。按 C1 校验(会拼进本地落盘路径)。

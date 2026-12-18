@@ -8,6 +8,7 @@ import importlib.util
 import os
 from pathlib import Path
 import sys
+import threading
 import time
 try:
     from .generation_contract import validate, required_models, SOCKETS
@@ -82,7 +83,66 @@ def load_snapref(path, hashes):
     return sys.modules[name].NODE_CLASS_MAPPINGS["SnapRefMixSockets"]
 
 
-def generate(nodes, request, read_asset, snapref_class=None, progress=None):
+class ProgressPublisher:
+    """Coalesce telemetry off the GPU execution path; never wait for network I/O."""
+    def __init__(self, write):
+        self._write = write
+        self._condition = threading.Condition()
+        self._pending = None
+        self._closed = False
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def publish(self, update):
+        with self._condition:
+            if not self._closed:
+                self._pending = dict(update)
+                self._condition.notify()
+
+    def close(self):
+        with self._condition:
+            self._closed = True
+            self._pending = None
+            self._condition.notify()
+
+    def _run(self):
+        while True:
+            with self._condition:
+                self._condition.wait_for(lambda: self._pending is not None or self._closed)
+                if self._closed:
+                    return
+                update, self._pending = self._pending, None
+            try:
+                self._write(update)
+            except Exception:
+                # Best-effort only; the durable job/result state is authoritative.
+                pass
+
+
+def sample_with_progress(sample, report):
+    """Use ComfyUI's real KSampler callback, without changing sampling or previews."""
+    if report is None:
+        return sample()
+    import comfy.utils
+    previous = comfy.utils.PROGRESS_BAR_HOOK
+
+    def hook(value, total, preview, **kwargs):
+        if previous is not None:
+            previous(value, total, preview, **kwargs)
+        try:
+            report(value, total)
+        except Exception:
+            pass
+
+    comfy.utils.set_progress_bar_global_hook(hook)
+    try:
+        return sample()
+    finally:
+        comfy.utils.set_progress_bar_global_hook(previous)
+
+
+def generate(nodes, request, read_asset, snapref_class=None, progress=None,
+             sampling_progress=None):
     """read_asset(asset_id) returns (manifest, binary); return IMAGE manifest/binary."""
     validate(request)
     import torch
@@ -141,9 +201,10 @@ def generate(nodes, request, read_asset, snapref_class=None, progress=None):
                 latent = nodes.SetLatentNoiseMask().set_mask(latent, mask)[0]
         else:
             latent = nodes.EmptyLatentImage().generate(s["width"], s["height"], s["batch_size"])[0]
-        latent = stage("sampling", lambda: nodes.KSampler().sample(
-            model, s["seed"], s["steps"], s["cfg"], s["sampler"], s["scheduler"],
-            pos, neg, latent, s["denoise"])[0])
+        latent = stage("sampling", lambda: sample_with_progress(
+            lambda: nodes.KSampler().sample(
+                model, s["seed"], s["steps"], s["cfg"], s["sampler"], s["scheduler"],
+                pos, neg, latent, s["denoise"])[0], sampling_progress))
         image = stage("decode", lambda: nodes.VAEDecode().decode(vae, latent)[0].detach().cpu().contiguous())
         manifest, blob = stage("result_encode", lambda: encode(image.numpy(), "BHWC"))
     return manifest, blob, timings

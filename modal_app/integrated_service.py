@@ -50,6 +50,7 @@ app = modal.App()
 models = modal.Volume.from_name(MODEL_VOLUME, create_if_missing=False)
 transfer = modal.Volume.from_name(TRANSFER_VOLUME, create_if_missing=True)
 locks = modal.Dict.from_name(TRANSFER_VOLUME + "-locks", create_if_missing=True)
+progress_store = modal.Dict.from_name(TRANSFER_VOLUME + "-progress", create_if_missing=True)
 
 cpu_image = (modal.Image.debian_slim(python_version="3.12")
              .pip_install("numpy", "zstandard", "lz4")
@@ -71,6 +72,10 @@ CPU_KW = dict(image=cpu_image, timeout=120, min_containers=0,
 GPU_KW = dict(image=gpu_image, timeout=TIMEOUT, min_containers=0, max_containers=10,
               scaledown_window=SCALEDOWN, retries=0,
               volumes={str(ROOT): transfer, str(MODELS): models.with_mount_options(read_only=True)})
+
+
+def _progress_key(jid, dg, cid):
+    return f"{jid}:{dg}:{cid}"
 
 
 def _coord():
@@ -242,6 +247,13 @@ def integrated_control(action, payload=None):
                 # Success without visible artifact stays unresolved, never a
                 # false failure or a reason to submit a second GPU job.
             job = _locked(c.status, jid, dg)
+        if job and job["status"] == "running" and job.get("call_id"):
+            try:
+                detail = progress_store.get(_progress_key(jid, dg, job["call_id"]))
+                if detail is not None:
+                    job = dict(job, progress=detail)
+            except Exception:
+                pass
         return job
     if action == "submit":
         request = payload["request"]
@@ -282,7 +294,15 @@ def _run(request):
     if not _control("begin_compute", identity):
         return {"duplicate_or_cancelled": True}
     persistence_started = False
+    publisher = None
     try:
+        from gpu_runtime import ProgressPublisher
+        try:
+            key = _progress_key(jid, dg, cid)
+            publisher = ProgressPublisher(lambda update: progress_store.put(key, update))
+            publisher.publish({"stage": "bootstrap"})
+        except Exception:
+            pass
         if request["runtime_version"] != RUNTIME_ID:
             raise RuntimeError("Runtime changed")
         transfer.reload()
@@ -312,17 +332,39 @@ def _run(request):
             return json.loads((folder / "manifest.json").read_bytes()), (folder / "data").read_bytes()
         from gpu_runtime import generate
         sampling_elapsed = None
+        last_step_report = None
+        last_sample = {}
+        first_sample = None
+
         def progress(stage):
             nonlocal sampling_elapsed
             if stage == "sampling":
                 sampling_elapsed = time.monotonic() - entry_mono
-        manifest, blob, timings = generate(_NODES, request, read_asset, snap_class, progress=progress)
+            if publisher:
+                publisher.publish(dict(last_sample, stage=stage))
+
+        def sampling_progress(step, total):
+            nonlocal last_step_report, last_sample, first_sample
+            now = time.monotonic()
+            if first_sample is None:
+                first_sample = (step, now)
+            last_sample = {"step": step, "total": total}
+            if step > first_sample[0]:
+                per_step = (now - first_sample[1]) / (step - first_sample[0])
+                last_sample.update(seconds_per_step=per_step, eta_s=per_step * (total - step))
+            if publisher and (last_step_report is None or step >= total or now - last_step_report >= 1.0):
+                publisher.publish(dict(last_sample, stage="sampling"))
+                last_step_report = now
+
+        manifest, blob, timings = generate(_NODES, request, read_asset, snap_class,
+                                           progress=progress, sampling_progress=sampling_progress)
         import torch
         result = dict(job_id=jid, request_digest=dg, manifest=manifest,
-                      timings_s=timings, gpu=torch.cuda.get_device_name(),
+                      timings_s=timings, gpu=torch.cuda.get_device_name(), comfyui_tag=TAG,
                       worker_entered_at=entry_epoch, sampling_start_s=sampling_elapsed,
                       worker_s=time.monotonic() - entry_mono)
         persistence_started = True
+        progress("persisting")
         folder = _result_path(jid)
         folder.mkdir(parents=True, exist_ok=True)
         with (folder / "data").open("xb") as f:
@@ -339,6 +381,9 @@ def _run(request):
         except Exception:
             pass
         raise
+    finally:
+        if publisher:
+            publisher.close()
     # No blocking CPU verification/receipt RPC while holding a GPU.
     # NAS status recovers the committed artifact and advances the journal.
     print("[modal_bridge] integrated worker trace:", json.dumps({

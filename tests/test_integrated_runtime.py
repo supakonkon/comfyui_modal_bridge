@@ -1,5 +1,7 @@
 """CPU-only integration checks, no Modal calls or real model execution."""
 import copy
+import json
+import threading
 from pathlib import Path
 import sys
 import tempfile
@@ -14,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "modal_app"))
 from generation_contract import request_digest, validate, runtime_identity  # noqa: E402
 from tensor_codec import encode, decode  # noqa: E402
 from integrated_control import Coordinator, Busy, LOCK  # noqa: E402
+from gpu_runtime import ProgressPublisher, sample_with_progress  # noqa: E402
 
 
 class Volume:
@@ -49,6 +52,54 @@ def request(asset=None):
 
 
 class IntegratedTest(unittest.TestCase):
+    def test_sampling_observer_preserves_real_callback_and_restores_hook(self):
+        comfy = types.ModuleType("comfy")
+        comfy.__path__ = []
+        utils = comfy.utils = types.ModuleType("comfy.utils")
+        old_events, observed = [], []
+        def previous(value, total, preview, **kw):
+            old_events.append((value, total, preview, kw))
+        utils.PROGRESS_BAR_HOOK = previous
+        utils.set_progress_bar_global_hook = lambda hook: setattr(utils, "PROGRESS_BAR_HOOK", hook)
+        with patch.dict(sys.modules, {"comfy": comfy, "comfy.utils": utils}):
+            def sample():
+                utils.PROGRESS_BAR_HOOK(1, 7, None, node_id=None)
+                utils.PROGRESS_BAR_HOOK(7, 7, b"preview", node_id=None)
+                return "unchanged latent"
+            self.assertEqual(sample_with_progress(sample, lambda v, t: observed.append((v, t))),
+                             "unchanged latent")
+            self.assertEqual(observed, [(1, 7), (7, 7)])
+            self.assertEqual(old_events[-1], (7, 7, b"preview", {"node_id": None}))
+            self.assertIs(utils.PROGRESS_BAR_HOOK, previous)
+            def failing_sample():
+                raise RuntimeError("sampling failed")
+            with self.assertRaisesRegex(RuntimeError, "sampling failed"):
+                sample_with_progress(failing_sample, lambda v, t: None)
+            self.assertIs(utils.PROGRESS_BAR_HOOK, previous)
+
+    def test_slow_or_failed_telemetry_does_not_block_sampling(self):
+        entered, release, latest = threading.Event(), threading.Event(), threading.Event()
+        writes = []
+        def write(update):
+            writes.append(update)
+            if update["step"] == 1:
+                entered.set()
+                release.wait(5)
+                raise RuntimeError("telemetry unavailable")
+            latest.set()
+        publisher = ProgressPublisher(write)
+        try:
+            publisher.publish({"step": 1})
+            self.assertTrue(entered.wait(5))
+            publisher.publish({"step": 2})
+            publisher.publish({"step": 3})
+            release.set()
+            self.assertTrue(latest.wait(5))
+            self.assertEqual(writes, [{"step": 1}, {"step": 3}])
+        finally:
+            release.set()
+            publisher.close()
+
     def test_codec(self):
         x = np.random.default_rng(1).random((1, 32, 32, 3), dtype=np.float32)
         a, raw = encode(x, "BHWC", "raw")
@@ -423,6 +474,69 @@ class RecoveryTest(unittest.TestCase):
             r["runtime_version"] = client.health["runtime_id"]
             client.call("reserve", request=r)
             self.assertEqual(calls, [("reserve", {"request": r})])
+
+    def test_settings_remain_available_without_image_or_modal(self):
+        # Existing receipts (before execution metadata was introduced) still
+        # expose the exact resolved request, and new receipts retain metadata
+        # even after the image retention window ends.
+        self.cache.save_result(self.jid, self.dg, self.manifest, self.blob)
+        old = json.loads(self.cache.settings(self.jid))
+        self.assertEqual(old["request"], self.r)
+        self.assertIsNone(old["execution"])
+        execution = {"gpu": "NVIDIA L4", "comfyui_tag": "v0.49.0",
+                     "result_shape": [1, 8, 8, 3], "timings_s": {"sampling": 12.0}}
+        self.cache.save_result(self.jid, self.dg, self.manifest, self.blob, metadata=execution)
+        self.cache.status(self.jid, self.dg, "received")
+        self.cache.mark_history_done(self.jid, self.dg)
+        with self.cache.transaction() as db:
+            db.execute("UPDATE jobs SET updated=0 WHERE id=?", (self.jid,))
+        self.cache.gc()
+        self.assertIsNone(self.cache.result(self.jid, self.dg))
+        with patch.object(self.client.Client, "__init__", side_effect=AssertionError("cloud call")):
+            settings = json.loads(self.client.Client.result_settings(self.jid))
+        self.assertEqual(settings["request"], self.r)
+        self.assertEqual(settings["result_shape"], [1, 8, 8, 3])
+        self.assertEqual(settings["execution"], execution)
+
+    def test_same_running_state_forwards_actual_steps_without_extra_status_calls(self):
+        test = self
+        snapshots = iter([
+            {"status": "running", "progress": {"stage": "sampling", "step": 1, "total": 8}},
+            {"status": "running", "progress": {"stage": "sampling", "step": 5, "total": 8}},
+            {"status": "completed", "result": {"job_id": self.jid, "request_digest": self.dg,
+                                               "manifest": self.manifest}},
+        ])
+        actions, reports = [], []
+        class FakeClient(self.client.Client):
+            def __init__(self):
+                self.cache = test.cache
+                self.cfg = {}
+                self.health = {"runtime_id": test.r["runtime_version"]}
+                self.tier = test.r["gpu_tier"]
+                self.remote_identity = test.remote
+                self.volume = types.SimpleNamespace(read_file=lambda path: iter([test.blob]))
+            def call(self, action, identity=None, **kwargs):
+                actions.append(action)
+                if action == "reserve":
+                    return {"status": "prepared"}
+                if action == "status":
+                    return next(snapshots)
+                if action in ("submit", "ack"):
+                    return True
+                raise AssertionError("Unexpected action: " + action)
+            def _gc(self):
+                pass
+        comfy = types.ModuleType("comfy")
+        comfy.__path__ = []
+        mm = comfy.model_management = types.ModuleType("comfy.model_management")
+        mm.throw_exception_if_processing_interrupted = lambda: None
+        mm.InterruptProcessingException = type("InterruptProcessingException", (Exception,), {})
+        with patch.dict(sys.modules, {"comfy": comfy, "comfy.model_management": mm}):
+            with patch.object(self.client.time, "sleep"):
+                result = FakeClient().generate(self.r, {}, progress=lambda stage, detail: reports.append((stage, detail)))
+        self.assertEqual(result.tobytes(), self.arr.tobytes())
+        self.assertEqual([d["step"] for _, d in reports if d], [1, 5])
+        self.assertEqual(actions, ["reserve", "submit", "status", "status", "status", "ack"])
 
     def test_local_receipt_does_not_construct_modal_client(self):
         self.cache.save_result(self.jid, self.dg, self.manifest, self.blob)

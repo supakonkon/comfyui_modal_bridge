@@ -43,6 +43,8 @@ class LocalCache:
                 db.execute("ALTER TABLE jobs ADD COLUMN history_done INTEGER NOT NULL DEFAULT 0")
             if "remote" not in columns:
                 db.execute("ALTER TABLE jobs ADD COLUMN remote BLOB")
+            if "result_meta" not in columns:
+                db.execute("ALTER TABLE jobs ADD COLUMN result_meta BLOB")
             db.execute("""CREATE TABLE IF NOT EXISTS pins (
                 job TEXT NOT NULL, asset TEXT NOT NULL, PRIMARY KEY(job, asset),
                 FOREIGN KEY(job) REFERENCES jobs(id),
@@ -147,6 +149,25 @@ class LocalCache:
             return dict(digest=row[0], status=row[1], history=json.loads(row[2]),
                         remote=json.loads(row[3]) if row[3] is not None else None)
 
+    def settings(self, jid):
+        """Read the original resolved request without reading image data or using Modal."""
+        with self.transaction() as db:
+            row = db.execute("SELECT digest,status,request,history,result_manifest,result_meta FROM jobs WHERE id=?",
+                             (jid,)).fetchone()
+        if row is None:
+            raise ValueError("Unknown local job ID")
+        dg, status, stored, history, result, result_meta = row
+        request = json.loads(stored)
+        if request["job_id"] != jid or request_digest(request) != dg:
+            raise ValueError("Local job request identity mismatch")
+        return json.dumps({"job_id": jid, "request_digest": dg, "job_status": status,
+                           "request": request,
+                           "history_post_ids": json.loads(history),
+                           "result_shape": json.loads(result)["asset"]["shape"] if result else (
+                               json.loads(result_meta).get("result_shape") if result_meta else None),
+                           "execution": json.loads(result_meta) if result_meta else None},
+                          ensure_ascii=False, indent=2)
+
     def history(self, jid, dg):
         with self.transaction() as db:
             row = db.execute("SELECT history FROM jobs WHERE id=? AND digest=?", (jid, dg)).fetchone()
@@ -168,7 +189,7 @@ class LocalCache:
             return [(jid, dg, json.loads(history)) for jid, dg, history in db.execute(
                 "SELECT id,digest,history FROM jobs WHERE history_done=0 AND status IN ('queued','running','completed','result_saved','received')")]
 
-    def save_result(self, jid, dg, manifest, blob):
+    def save_result(self, jid, dg, manifest, blob, metadata=None):
         result = decode(manifest, blob)
         with self.transaction() as db:
             row = db.execute("SELECT digest,result_manifest FROM jobs WHERE id=?", (jid,)).fetchone()
@@ -176,8 +197,10 @@ class LocalCache:
                 raise ValueError("Unknown local receipt")
             if row[1] and json.loads(row[1]) != manifest:
                 raise ValueError("Conflicting local receipt")
-            db.execute("UPDATE jobs SET result_manifest=?,result_data=?,status=?,updated=? WHERE id=?",
-                       (canonical(manifest), blob, "result_saved", time.time(), jid))
+            db.execute("UPDATE jobs SET result_manifest=?,result_data=?,status=?,updated=?,"
+                       "result_meta=COALESCE(?,result_meta) WHERE id=?",
+                       (canonical(manifest), blob, "result_saved", time.time(),
+                        canonical(metadata) if metadata is not None else None, jid))
         return result
 
     def result(self, jid, dg):

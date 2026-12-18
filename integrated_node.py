@@ -144,7 +144,8 @@ class ModalGenerate:
                        "execution_list": "EXECUTION_LIST"}}
 
     INPUT_IS_LIST = True
-    RETURN_TYPES = ("IMAGE",)
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("images", "settings")
     FUNCTION = "generate"
     CATEGORY = "Modal Bridge"
 
@@ -205,8 +206,27 @@ class ModalGenerate:
         bar = comfy.utils.ProgressBar(5)
         stages = {"preparing": 1, "submitting": 2, "queued": 2, "running": 3,
                   "completed": 4, "received": 4, "fetching": 4}
-        def progress(stage):
-            bar.update_absolute(stages.get(stage, 1), 5)
+        sample_seen = False
+        def progress(stage, detail=None):
+            nonlocal sample_seen
+            if detail:
+                step, total = detail.get("step"), detail.get("total")
+                if type(step) is int and type(total) is int and 0 <= step <= total and total > 0:
+                    sample_seen = True
+                    bar.update_absolute(step, total)
+            if not sample_seen and stage not in ("failed", "cancelled"):
+                bar.update_absolute(stages.get(stage, 1), 5)
+            # Native progress remains the primary indicator; this optional label
+            # distinguishes loading, sampling, decoding and result transfer.
+            try:
+                from server import PromptServer
+                server = PromptServer.instance
+                if server.client_id is not None:
+                    server.send_sync("modal_bridge.integrated_progress",
+                                     dict(detail or {}, state=stage, node=node_id,
+                                          prompt_id=str(ctx.prompt_id)), sid=server.client_id)
+            except Exception:
+                pass
         import nodes
         browser = nodes.NODE_CLASS_MAPPINGS.get("DanbooruBrowser")
         history = []
@@ -225,10 +245,16 @@ class ModalGenerate:
                     client.cache.mark_history_done(jid, dg)
                 except Exception as exc:
                     print("[modal_bridge] pending history deferred:", type(exc).__name__, flush=True)
-        result = client.generate(request, encoded, history=history, accepted=accepted,
-                                 progress=progress, started_at=started_at, refresh_ids=refresh_ids)
-        bar.update_absolute(5, 5)
-        return (torch.from_numpy(result),)
+        try:
+            result = client.generate(request, encoded, history=history, accepted=accepted,
+                                     progress=progress, started_at=started_at, refresh_ids=refresh_ids)
+        except BaseException:
+            progress("failed")
+            raise
+        settings = client.cache.settings(job_id)
+        progress("received")
+        bar.update_absolute(bar.total, bar.total)
+        return (torch.from_numpy(result), settings)
 
 
 class ModalRecover:
@@ -237,7 +263,8 @@ class ModalRecover:
     def INPUT_TYPES(cls):
         return {"required": {"job_id": ("STRING", {"default": ""})}}
 
-    RETURN_TYPES = ("IMAGE",)
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("images", "settings")
     FUNCTION = "recover"
     CATEGORY = "Modal Bridge"
 
@@ -253,10 +280,33 @@ class ModalRecover:
             def accepted(jid, pids):
                 if pids:
                     browser.record_history(pids, "modal:" + jid)
-        return (torch.from_numpy(Client.recover(job_id.strip(), accepted=accepted)),)
+        jid = job_id.strip()
+        result = Client.recover(jid, accepted=accepted)
+        return (torch.from_numpy(result), Client.result_settings(jid))
+
+
+class ModalJobSettings:
+    """Inspect a historical job, even when its image receipt has expired."""
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"job_id": ("STRING", {"default": ""})}}
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("settings",)
+    FUNCTION = "inspect"
+    CATEGORY = "Modal Bridge"
+
+    @classmethod
+    def IS_CHANGED(cls, **kwargs):
+        return float("nan")
+
+    def inspect(self, job_id):
+        return (Client.result_settings(job_id.strip()),)
 
 
 NODE_CLASS_MAPPINGS = {"ModalGenerate": ModalGenerate, "ModalLoRA": ModalLoRA,
-                       "ModalModelChoice": ModalModelChoice, "ModalRecover": ModalRecover}
+                       "ModalModelChoice": ModalModelChoice, "ModalRecover": ModalRecover,
+                       "ModalJobSettings": ModalJobSettings}
 NODE_DISPLAY_NAME_MAPPINGS = {"ModalGenerate": "Modal Generate", "ModalLoRA": "Modal LoRA",
-                              "ModalModelChoice": "Modal Model Choice", "ModalRecover": "Modal Recover Result"}
+                              "ModalModelChoice": "Modal Model Choice", "ModalRecover": "Modal Recover Result",
+                              "ModalJobSettings": "Modal Job Settings"}

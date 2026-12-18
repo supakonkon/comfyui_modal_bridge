@@ -197,13 +197,20 @@ class Client:
         if meta["job_id"] != jid or meta["request_digest"] != dg:
             raise RuntimeError("Modal result identity mismatch")
         blob = b"".join(self.volume.read_file("/_integrated_outputs/" + jid + "/data"))
-        result = self.cache.save_result(jid, dg, meta["manifest"], blob)
+        execution = {k: meta[k] for k in ("gpu", "comfyui_tag", "timings_s", "worker_entered_at",
+                                          "sampling_start_s", "worker_s") if k in meta}
+        execution["result_shape"] = meta["manifest"]["asset"]["shape"]
+        result = self.cache.save_result(jid, dg, meta["manifest"], blob, metadata=execution)
         try:
             if self.call("ack", identity):
                 self.cache.status(jid, dg, "received")
         except Exception:
             print("[modal_bridge] result saved; ACK pending", flush=True)
         return result
+
+    @classmethod
+    def result_settings(cls, jid):
+        return LocalCache(config._config_path().parent / "integrated").settings(jid)
 
     @classmethod
     def recover(cls, jid, accepted=None):
@@ -269,10 +276,10 @@ class Client:
             except Exception:
                 pass
             return result
-        def report(stage):
+        def report(stage, detail=None):
             throw_exception_if_processing_interrupted()
             if progress:
-                progress(stage)
+                progress(stage, detail)
         owned_preparation = False
         try:
             report("preparing")
@@ -301,6 +308,7 @@ class Client:
             # Queue wait is not worker execution time. Begin the bound on observed running.
             seen_accept = False
             last_state = None
+            last_progress = None
             while deadline is None or time.monotonic() < deadline:
                 throw_exception_if_processing_interrupted()
                 try:
@@ -326,6 +334,10 @@ class Client:
                     self.cache.status(jid, dg, state)
                     report(state)
                     last_state = state
+                detail = job.get("progress")
+                if state == "running" and isinstance(detail, dict) and detail != last_progress:
+                    report("running", detail)
+                    last_progress = detail
                 if (state in ("queued", "running", "completed", "received")
                         or job.get("call_id")) and not seen_accept:
                     if accepted:

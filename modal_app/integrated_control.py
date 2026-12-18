@@ -238,6 +238,17 @@ class Coordinator:
             self.save(state)
             return True
 
+    def reconcile_terminal(self, jid, digest, call_id, status):
+        if status not in ("failed", "cancelled"):
+            raise ValueError("Invalid terminal observation")
+        with self.transaction() as state:
+            job = self._job(state, jid, digest)
+            if not job or job["status"] not in ("submitting", "queued", "running", "unknown") or job["call_id"] != call_id:
+                return False
+            job.update(status=status, completed_at=time.time())
+            self.save(state)
+            return True
+
     def request_cancel(self, jid, digest):
         with self.transaction() as state:
             job = self._job(state, jid, digest)

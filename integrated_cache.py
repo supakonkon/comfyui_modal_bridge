@@ -35,8 +35,10 @@ class LocalCache:
                 id TEXT PRIMARY KEY, digest TEXT NOT NULL, status TEXT NOT NULL,
                 created REAL NOT NULL, updated REAL NOT NULL,
                 request BLOB NOT NULL, history BLOB,
-                result_manifest BLOB, result_data BLOB
+                result_manifest BLOB, result_data BLOB, history_done INTEGER NOT NULL DEFAULT 0
             )""")
+            if "history_done" not in {r[1] for r in db.execute("PRAGMA table_info(jobs)")}:
+                db.execute("ALTER TABLE jobs ADD COLUMN history_done INTEGER NOT NULL DEFAULT 0")
             db.execute("""CREATE TABLE IF NOT EXISTS pins (
                 job TEXT NOT NULL, asset TEXT NOT NULL, PRIMARY KEY(job, asset),
                 FOREIGN KEY(job) REFERENCES jobs(id),
@@ -110,6 +112,27 @@ class LocalCache:
             if status in TERMINAL:
                 db.execute("DELETE FROM pins WHERE job=?", (jid,))
             return status
+
+    def history(self, jid, dg):
+        with self.transaction() as db:
+            row = db.execute("SELECT history FROM jobs WHERE id=? AND digest=?", (jid, dg)).fetchone()
+            if not row:
+                raise ValueError("Unknown local job")
+            return json.loads(row[0])
+
+    def history_done(self, jid, dg):
+        with self.transaction() as db:
+            row = db.execute("SELECT history_done FROM jobs WHERE id=? AND digest=?", (jid, dg)).fetchone()
+            return bool(row and row[0])
+
+    def mark_history_done(self, jid, dg):
+        with self.transaction() as db:
+            db.execute("UPDATE jobs SET history_done=1 WHERE id=? AND digest=?", (jid, dg))
+
+    def pending_history(self):
+        with self.transaction() as db:
+            return [(jid, dg, json.loads(history)) for jid, dg, history in db.execute(
+                "SELECT id,digest,history FROM jobs WHERE history_done=0 AND status IN ('queued','running','completed','result_saved','received')")]
 
     def save_result(self, jid, dg, manifest, blob):
         result = decode(manifest, blob)

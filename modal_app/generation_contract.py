@@ -10,7 +10,7 @@ VERSION = 1
 SOCKETS = ("character", "character_2", "style", "style_2", "init_image", "init_mask")
 SNAPREF_FILES = ("__init__.py", "adapter_info.py", "mix.py", "mix_attention.py", "mix_rules.py", "simple.py")
 HEX = re.compile(r"[0-9a-f]{64}")
-JOB = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+JOB = re.compile(r"[0-9a-f]{64}")
 
 
 def canonical(value):

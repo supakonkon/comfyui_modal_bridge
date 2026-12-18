@@ -48,7 +48,7 @@ ENV = {k: v for k, v in os.environ.items() if k in (
 app = modal.App()
 models = modal.Volume.from_name(MODEL_VOLUME, create_if_missing=False)
 transfer = modal.Volume.from_name(TRANSFER_VOLUME, create_if_missing=True)
-locks = modal.Dict.from_name(APP_NAME + "-integrated-locks", create_if_missing=True)
+locks = modal.Dict.from_name(TRANSFER_VOLUME + "-locks", create_if_missing=True)
 
 cpu_image = (modal.Image.debian_slim(python_version="3.12")
              .pip_install("numpy", "zstandard", "lz4")
@@ -197,6 +197,25 @@ def integrated_control(action, payload=None):
                 _check_result(jid, dg, result)
                 _locked(c.finish, jid, dg, job["call_id"], "completed", result)
                 job = _locked(c.status, jid, dg)
+        if job and job["status"] in ("submitting", "queued", "running", "unknown") and job.get("call_id"):
+            # A terminal call is positive evidence that no GPU execution can still be running.
+            try:
+                modal.FunctionCall.from_id(job["call_id"]).get(timeout=0)
+            except TimeoutError:
+                pass
+            except modal.exception.FunctionTimeoutError:
+                _locked(c.reconcile_terminal, jid, dg, job["call_id"], "failed")
+            except modal.exception.InputCancellation:
+                _locked(c.reconcile_terminal, jid, dg, job["call_id"], "cancelled")
+            except Exception:
+                # Ambiguous SDK errors (network, permission, expired result) are not proof.
+                pass
+            else:
+                # A returned worker without a committed result cannot be submitted again.
+                if job["status"] != "running" or not (_result_path(jid) / "result.json").is_file():
+                    _locked(c.reconcile_terminal, jid, dg, job["call_id"],
+                            "cancelled" if job["cancel_requested"] else "failed")
+            job = _locked(c.status, jid, dg)
         return job
     if action == "submit":
         request = payload["request"]
@@ -232,6 +251,7 @@ def _run(request):
     identity = {"job_id": jid, "digest": dg, "call_id": cid}
     if not _control("begin_compute", identity):
         return {"duplicate_or_cancelled": True}
+    persistence_started = False
     try:
         if request["runtime_version"] != RUNTIME_ID:
             raise RuntimeError("Runtime changed")
@@ -267,6 +287,7 @@ def _run(request):
         result = dict(job_id=jid, request_digest=dg, manifest=manifest,
                       timings_s=timings, gpu=torch.cuda.get_device_name(),
                       worker_s=time.monotonic() - begin)
+        persistence_started = True
         folder = _result_path(jid)
         folder.mkdir(parents=True, exist_ok=True)
         with (folder / "data").open("xb") as f:
@@ -275,8 +296,11 @@ def _run(request):
             json.dump(result, f, separators=(",", ":"), allow_nan=False)
         transfer.commit()
     except BaseException:
+        # The commit result can be ambiguous. A durable result is recovered by status;
+        # do not publish a false failure after starting persistence.
         try:
-            _control("finish", dict(identity, status="failed"))
+            if not persistence_started:
+                _control("finish", dict(identity, status="failed"))
         except Exception:
             pass
         raise

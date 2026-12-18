@@ -134,6 +134,9 @@ class Client:
                            float(self.cfg.get("asset_cache_frequency_half_life_days", 14)))
         result = self.cache.result(jid, dg)
         if result is not None:
+            if accepted and not self.cache.history_done(jid, dg):
+                accepted(jid, self.cache.history(jid, dg))
+                self.cache.mark_history_done(jid, dg)
             # A previous ACK may have been lost; never regenerate an already received result.
             try:
                 if self.call("ack", identity):
@@ -153,7 +156,7 @@ class Client:
                 self.prepare_models(request)
                 self._prepare_assets(request, identity)
                 state = "prepared"
-            if state == "prepared":
+            if state == "prepared" and self.cache.status(jid, dg) not in ("submitting", "unknown", "queued", "running"):
                 report("submitting")
                 self.cache.status(jid, dg, "submitting")
                 try:
@@ -162,10 +165,11 @@ class Client:
                     # The request may have crossed the network. Observe only; no new ID/spawn.
                     self.cache.status(jid, dg, "unknown")
             timeout = max(180, int(self.cfg.get("worker_timeout_sec", 1200)) + 360)
-            deadline = time.monotonic() + timeout
+            deadline = None
+            # Queue wait is not worker execution time. Begin the bound on observed running.
             seen_accept = False
             last_state = None
-            while time.monotonic() < deadline:
+            while deadline is None or time.monotonic() < deadline:
                 throw_exception_if_processing_interrupted()
                 try:
                     job = self.call("status", identity)
@@ -176,6 +180,13 @@ class Client:
                     time.sleep(1.5)
                     continue
                 state = job["status"]
+                if state == "running" and deadline is None:
+                    deadline = time.monotonic() + timeout
+                if state in ("unknown", "submitting", "prepared") and deadline is None:
+                    # Ambiguous submission must not block the Queue forever.
+                    deadline = time.monotonic() + timeout
+                if state == "queued":
+                    deadline = None
                 if state != last_state:
                     self.cache.status(jid, dg, state)
                     report(state)
@@ -185,6 +196,7 @@ class Client:
                     if accepted:
                         try:
                             accepted(jid, history)
+                            self.cache.mark_history_done(jid, dg)
                             seen_accept = True
                         except Exception as exc:
                             print("[modal_bridge] integrated history update deferred:", type(exc).__name__, flush=True)

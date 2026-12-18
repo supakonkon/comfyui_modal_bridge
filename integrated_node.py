@@ -154,7 +154,23 @@ class ModalGenerate:
                   "completed": 4, "received": 4, "fetching": 4}
         def progress(stage):
             bar.update_absolute(stages.get(stage, 1), 5)
-        result = Client().generate(request, encoded, progress=progress)
+        import nodes
+        browser = nodes.NODE_CLASS_MAPPINGS.get("DanbooruBrowser")
+        history = []
+        accepted = None
+        if browser is not None and hasattr(browser, "modal_history_for"):
+            history = browser.modal_history_for(node_id)
+            def accepted(jid, pids):
+                if pids:
+                    browser.record_history(pids, "modal:" + jid)
+        elif any(n.get("class_type") == "DanbooruBrowser" for n in _one(dynprompt, "dynprompt").get_original_prompt().values()):
+            raise RuntimeError("Danbooru Browser needs integrated history support; update the companion node")
+        client = Client()
+        if accepted:
+            for jid, dg, pids in client.cache.pending_history():
+                accepted(jid, pids)
+                client.cache.mark_history_done(jid, dg)
+        result = client.generate(request, encoded, history=history, accepted=accepted, progress=progress)
         bar.update_absolute(5, 5)
         return (torch.from_numpy(result),)
 

@@ -7,7 +7,6 @@ Do not mount this as a writable SQLite database across containers.
 """
 from __future__ import annotations
 import contextlib
-import hashlib
 import json
 import math
 import os

@@ -18,7 +18,6 @@ import re
 
 from generation_contract import SNAPREF_FILES, request_digest, required_models, digest
 from integrated_control import Coordinator, Busy
-from tensor_codec import decode
 
 APP_NAME = os.environ.get("MODAL_BRIDGE_APP_NAME", "comfyui-bridge")
 MODEL_VOLUME = os.environ.get("MODAL_BRIDGE_VOLUME", "comfyui-bridge-models")

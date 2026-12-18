@@ -36,7 +36,7 @@ def run_probe(spec, claim):
     import comfy.options
     comfy.options.enable_args_parsing()
     from comfy.cli_args import args, enables_dynamic_vram
-    import cuda_malloc  # allocator configuration before importing torch
+    import cuda_malloc  # noqa: F401 — allocator configuration before importing torch
     import comfy_aimdo.control as aimdo
     if enables_dynamic_vram():
         aimdo.init(simple_vram_headroom=None if args.reserve_vram is None else

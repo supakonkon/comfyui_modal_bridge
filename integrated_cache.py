@@ -14,7 +14,7 @@ import sqlite3
 import time
 
 from .modal_app.generation_contract import canonical, request_digest
-from .modal_app.tensor_codec import encode, decode
+from .modal_app.tensor_codec import decode
 
 TERMINAL = ("received", "failed", "cancelled")
 

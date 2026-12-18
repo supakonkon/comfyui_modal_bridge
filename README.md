@@ -1,5 +1,8 @@
 # comfyui_modal_bridge
 
+[![CI](https://github.com/supakonkon/comfyui_modal_bridge/actions/workflows/ci.yml/badge.svg?branch=feature%2Fintegrated-modal-runtime)](https://github.com/supakonkon/comfyui_modal_bridge/actions/workflows/ci.yml?query=branch%3Afeature%2Fintegrated-modal-runtime)
+
+
 > English | [中文](#chinese)
 
 **A ComfyUI Desktop plugin: push the current workflow to your own Modal Serverless GPU with one click; images / video / 3D flow back to your local canvas.** No good GPU locally, no terminal, no self-hosted cloud ComfyUI — install, enter a token once, click, done.

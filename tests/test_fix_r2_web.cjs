@@ -132,11 +132,13 @@ function batchTab({ batchCount = 3, cancelResp }) {
   const sb = tab.sb;
   Object.assign(sb, {
     activeWorkflowName: () => "wf", workflowHasApiNodes: () => false,
+    mbCaptureRandomSeedFields: () => new Map(),
     app: { graphToPrompt: async () => ({ output: { "9": { class_type: "SaveImage", inputs: {} } } }) },
     findOutputNodes: () => ["9"], fetchConfig: async () => ({ has_comfy_api_key: true }), isConfigured: () => true,
     checkVersionOrBlock: async () => true, requiredInputsPreflight: async () => true,
     vramPreflightOrConfirm: async () => true, reseedPrompt: (p) => p, openDeployDialog: () => {},
   });
+  sb.document.querySelectorAll = () => [{ value: String(batchCount), getClientRects: () => [1] }];
   vm.runInContext(between("async function queueOnModal(", "\n// ====="), sb);
   let card = null;
   const np = sb.newProgress;

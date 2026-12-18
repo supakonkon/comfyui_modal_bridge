@@ -225,7 +225,7 @@ def test_partial_download_retry_and_lost_response(monkeypatch, tmp_path):
     monkeypatch.setattr(rt.modal_volume, "download_volume_file", download)
     monkeypatch.setattr(rt.modal_volume, "remove_volume_path", remove)
     state = {"completed_at": 123, "images": [
-        {"filename": "first.png", "volume_path": "_outputs/job/first"},
+        {"filename": "first__mbseed_42_00001_.png", "volume_path": "_outputs/job/first"},
         {"filename": "second.png", "volume_path": "_outputs/job/second"}]}
 
     async def run():
@@ -239,7 +239,8 @@ def test_partial_download_retry_and_lost_response(monkeypatch, tmp_path):
         calls.clear()
         assert await rt._write_results(state, "job", "results", {}) == result
         assert not calls, "成功响应丢失后的重试不能重新请求已删的 Volume 文件"
-        (tmp_path / "output/results/job/first.png").write_bytes(b"changed")
+        assert result[0]["filename"] == "first_090203_42_001.png"
+        (tmp_path / "output" / result[0]["subfolder"] / result[0]["filename"]).write_bytes(b"changed")
         with pytest.raises(RuntimeError):
             await rt._write_results(state, "job", "results", {})
 

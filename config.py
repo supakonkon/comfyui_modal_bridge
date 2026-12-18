@@ -15,6 +15,11 @@ else:  # deploy.py / mcp_server.py 和独立测试以顶层模块导入
 
 # 默认配置(用户问答确认)
 DEFAULT_CONFIG = {
+    "asset_cache_nas_max_entries": 200,
+    "asset_cache_modal_max_entries": 1000,
+    "asset_cache_frequency_half_life_days": 14,
+    "asset_cache_recency_half_life_days": 2,
+    "asset_cache_recency_weight": 2.0,
     # ── Endpoint(deploy.py 自动写)──
     "modal_endpoint_base": "https://YOUR_WORKSPACE--comfyui-bridge",
     "modal_app_name": "comfyui-bridge",
@@ -207,7 +212,7 @@ def read_local_capability_file(path: str) -> str:
     try:
         data = _read_config_file(p)
     except ConfigCorrupt as e:
-        print(f"[modal_bridge] ⚠ 读不到 local_api_capability:{e}", file=sys.stderr)
+        print(f"[modal_bridge] ⚠ Cannot read local_api_capability:{e}", file=sys.stderr)
         return ""
     if data is None:
         return ""

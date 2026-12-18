@@ -12,9 +12,17 @@ comfyui_modal_bridge — 把当前工作流推送到 Modal Serverless 跑,结果
 # 把 web/ 暴露给前端(modal_bridge.js 会被 ComfyUI 自动加载)
 WEB_DIRECTORY = "./web"
 
-# 不注册任何节点
+# CLI and legacy route tests also import this package outside ComfyUI.
+# Do not require the GPU/ComfyUI dependency graph in those environments.
 NODE_CLASS_MAPPINGS = {}
 NODE_DISPLAY_NAME_MAPPINGS = {}
+try:
+    import comfy.samplers  # noqa: F401
+except ModuleNotFoundError as exc:
+    if exc.name not in ("comfy", "comfy.samplers"):
+        raise
+else:
+    from .integrated_node import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
 
 
 # 注册 routes(import 时副作用)

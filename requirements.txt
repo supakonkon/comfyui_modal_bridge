@@ -4,3 +4,6 @@
 aiohttp
 pyyaml
 modal
+numpy
+zstandard
+lz4

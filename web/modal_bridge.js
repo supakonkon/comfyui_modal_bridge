@@ -636,8 +636,56 @@ const MODEL3D_EXT_RE = /\.(glb|gltf|obj|fbx|stl|ply|splat|spz|ksplat)$/i;
 // result(Preview3D)单独处理:它要的是 {result:[路径字符串,...]},loadFolder 前端写死 output。
 const DISPATCHABLE_KEYS = new Set(["images", "gifs", "videos", "3d"]);
 
-function displayInGraph(outputNodeIds, modalOutputs) {
-  if (!outputNodeIds?.length || !modalOutputs?.length) return 0;
+// SaveImage result delivery: retain the frontend store and verify actual media loading.
+const mbPreviewTokens = new WeakMap();
+function mbPreviewLog(jobId, event, detail) {
+  log(event, detail);
+  reportJobEvent(jobId || "?", event, detail);
+}
+function mbLoadPreviewImage(item) {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    const query = new URLSearchParams({filename: item.filename, subfolder: item.subfolder || "", type: item.type || "output"});
+    const url = api.apiURL(`/view?${query}`);
+    const timer = setTimeout(() => { image.onload = image.onerror = null; reject(new Error("image load timeout")); }, 12000);
+    image.onload = () => { clearTimeout(timer); resolve(image); };
+    image.onerror = () => { clearTimeout(timer); reject(new Error("/view image load failed")); };
+    image.src = url;
+  });
+}
+function mbVerifySaveImage(node, graph, nid, out, jobId) {
+  if ((node.comfyClass || node.type) !== "SaveImage" || !out.images?.length || out.animated?.some(Boolean)) return;
+  const wf = activeWorkflowKey();
+  const token = {};
+  mbPreviewTokens.set(node, token);
+  const signature = items => JSON.stringify((items || []).map(x => [x.filename, x.subfolder || "", x.type || "output"]));
+  const expected = signature(out.images);
+  const stillCurrent = () => (app.rootGraph || app.graph) === graph && activeWorkflowKey() === wf &&
+    (graph.getNodeById(node.id) === node) && mbPreviewTokens.get(node) === token &&
+    signature(app.nodeOutputs[String(nid)]?.images) === expected;
+  Promise.all(out.images.map(mbLoadPreviewImage)).then(images => {
+    if (!stillCurrent()) {
+      mbPreviewLog(jobId, "preview_stale", `node=${nid}; graph or output changed`);
+      return;
+    }
+    // Canvas fallback; Vue image previews continue to use the registered node outputs.
+    node.imgs = images;
+    node.imageIndex = null;
+    graph.setDirtyCanvas(true, true);
+    mbPreviewLog(jobId, "preview_loaded", `node=${nid}; images=${images.length}; ${images[0].naturalWidth}x${images[0].naturalHeight}`);
+  }).catch(error => {
+    if (!stillCurrent()) return;
+    mbPreviewLog(jobId, "preview_load_failed", `node=${nid}; ${error.message}`);
+    notify(`Image saved, but preview load failed (node ${nid}). See NAS log.`, "warn", 8000);
+  });
+}
+
+function displayInGraph(outputNodeIds, modalOutputs, jobId = null) {
+  if (!outputNodeIds?.length || !modalOutputs?.length) {
+    mbPreviewLog(jobId, "preview_no_outputs", `nodes=${JSON.stringify(outputNodeIds)}; outputs=${modalOutputs?.length || 0}`);
+    return 0;
+  }
+  const graph = app.rootGraph || app.graph;
   // 按来源节点分发(node_id 由新 worker 提供;老 worker 没有 → 回退广播,保持旧行为不破坏)。
   const hasNodeId = modalOutputs.some((o) => o.node_id != null);
   const byNode = {};
@@ -668,22 +716,24 @@ function displayInGraph(outputNodeIds, modalOutputs) {
 
   let placed = 0;
   for (const nid of outputNodeIds) {
-    const node = app.graph.getNodeById(parseInt(nid, 10)) || app.graph.getNodeById(nid);
+    const node = graph.getNodeById(nid) || graph.getNodeById(Number(nid));
     if (!node) continue;
     const mine = hasNodeId ? (byNode[String(nid)] || []) : modalOutputs;
     if (!mine.length) continue;
     const out = buildOutput(mine);
     if (!Object.keys(out).length) continue;  // 全是不可重建的键 → 不派发(文件仍已落盘)
     try {
-      api.dispatchEvent(new CustomEvent("executed", {
-        detail: { node: String(nid), display_node: String(nid), output: out },
-      }));
-    } catch (e) {}
-    try { node.onExecuted?.(out); } catch (e) {}
+      app.nodeOutputs[String(nid)] = out;
+    } catch (e) {
+      mbPreviewLog(jobId, "preview_registration_failed", `node=${nid}; ${String(e)}`);
+      continue;
+    }
+    try { node.onExecuted?.(out); } catch (e) { mbPreviewLog(jobId, "preview_callback_failed", `node=${nid}; ${String(e)}`); }
+    mbVerifySaveImage(node, graph, nid, out, jobId);
     placed++;
   }
   try { app.graph.setDirtyCanvas(true, true); } catch (e) {}
-  log(`displayInGraph: ids=[${outputNodeIds.join(",")}] placed=${placed} byNode=${hasNodeId}`);
+  mbPreviewLog(jobId, "preview_registered", `nodes=${outputNodeIds.join(",")}; placed=${placed}; returned=${modalOutputs.map(o => `${o.node_id ?? "?"}:${o.key ?? "images"}`).join(",")}`);
   return placed;
 }
 
@@ -734,7 +784,7 @@ function failLine(line) {
 // auto_deploy_blocker 的消息以「自动部署已中止」开头。两者都含「已中止」。
 // 它不是依赖装不上,出路是处理原因后「推送到云端」—— 文案必须和构建失败分开。
 function isProtectiveAbort(line) {
-  return typeof line === "string" && line.includes("✗") && line.includes("已中止");
+  return typeof line === "string" && line.includes("✗") && (line.includes("已中止") || line.includes("deployment aborted") || line.includes("Deployment aborted"));
 }
 
 async function checkNodesOnModal(prompt) {
@@ -748,6 +798,81 @@ async function checkNodesOnModal(prompt) {
 }
 
 // 流式 POST(/deploy、/add_nodes 共用):逐行回调 onLine,返回 __DEPLOY_DONE__ 的 rc(无则 null)
+
+// English presentation of local Bridge progress. Raw API streams are unchanged.
+function mbEnglishProgress(line) {
+  if (_locale() !== "en" || typeof line !== "string" || /^\s*__/.test(line)) return line;
+  const rules = [
+    [/Modal 一键部署/g, "Modal deployment"],
+    [/modal 包已就绪/g, "Modal package ready"],
+    [/未检测到 modal 包/g, "Modal package not installed"],
+    [/本插件的依赖由 ComfyUI Manager 在安装时装。手动 clone 进 custom_nodes 的话,/g, "Dependencies are installed by ComfyUI Manager. For manual clones into custom_nodes,"],
+    [/在 ComfyUI 用的那个 Python 环境里装一次即可:/g, "install once in the Python environment used by ComfyUI:"],
+    [/ComfyUI 的 python/g, "ComfyUI Python"],
+    [/装完重启 ComfyUI 再点部署。\(也可以在 Manager 里卸载后重装本插件,依赖会自动装上\)/g, "Restart ComfyUI after installation and deploy again (or reinstall this plugin using Manager)."],
+    [/私有节点依赖已变化\((\d+) 条\),自动重新部署/g, "Private node dependencies changed ($1 entries); redeploying"],
+    [/私有节点依赖镜像已更新/g, "Private node dependency image updated"],
+    [/私有节点依赖部署失败,停止本次提交/g, "Private node dependency deployment failed; submission stopped"],
+    [/ComfyUI: 本机=(.*?) → 云端 clone /g, "ComfyUI: local=$1 → cloud clone "],
+    [/\(会烤进云端 deployed_version\)/g, "(recorded as cloud deployed_version)"],
+    [/节点清单:并回云端独有的 (\d+) 个/g, "Node manifest: merged $1 cloud-only nodes"],
+    [/节点清单:云端有而本机清单缺的 (\d+) 个已并回\(不会被这次部署删掉\)/g, "Node manifest: merged $1 cloud-only nodes (retained during deployment)"],
+    [/推送到云端:比对本机与云端的差异,只推有变化的部分/g, "Push to cloud: compare local and cloud; transfer changed items only"],
+    [/私有节点:云端没有,跳过/g, "Private nodes: none in cloud; skipped"],
+    [/私有节点:云端有 (\d+) 个,但本机都没有对应目录\(多机场景,由拥有源码的那台推送\)/g, "Private nodes: $1 in cloud, none available locally (push from the source machine)"],
+    [/另有节点上传进行中,排队等待/g, "Waiting for another node upload"],
+    [/私有节点:(\d+\/\d+) 个有改动,正在推送/g, "Private nodes: uploading $1 changed nodes"],
+    [/已推送 (\d+) 个\(代码走 Volume 秒级生效;若其 requirements 也变了,下面会重建依赖层\)/g, "Uploaded $1 nodes (Volume code updates immediately; changed requirements trigger a dependency rebuild)"],
+    [/私有节点:(\d+) 个,与云端一致,无需推送/g, "Private nodes: $1 already match cloud; no upload"],
+    [/私有节点推送失败:/g, "Private node upload failed: "],
+    [/已停止本次推送 —— 继续下去云端会用旧代码\/旧依赖构建,那种「成功」比失败更难查。/g, "Upload stopped: continuing would build outdated code or dependencies."],
+    [/私有节点依赖:(\d+) 条\(镜像 build 期安装\)/g, "Private node dependencies: $1 (installed during image build)"],
+    [/云端模型目录类型:(\d+) 个\(自定义 (\d+):/g, "Cloud model directory types: $1 (custom $2: "],
+    [/更新 Modal Secret/g, "Updating Modal Secret"],
+    [/secret 创建失败\(token 可能无效\)/g, "Secret creation failed (token may be invalid)"],
+    [/modal deploy\(首次拉镜像约 3-5 分钟,别关窗口\)/g, "modal deploy (initial image pull may take 3–5 min; keep window open)"],
+    [/modal deploy 失败/g, "modal deploy failed"],
+    [/config 已写入/g, "Config saved"],
+    [/\/health 暂不可达\(endpoint 可能还在初始化,稍后重试\)/g, "/health temporarily unavailable (endpoint may still be starting; retry later)"],
+    [/自定义节点兼容性检测\(云端同镜像 boot 一次 ComfyUI,约 1 分钟\)/g, "Custom node compatibility check (boot ComfyUI with the cloud image; about 1 min)"],
+    [/兼容性检测未跑完\(不影响部署\);可稍后手动/g, "Compatibility check incomplete (deployment unaffected); later run"],
+    [/兼容性检测启动失败\(忽略\):/g, "Compatibility check failed to start (ignored): "],
+    [/本地没装 modal,无法上传/g, "Cannot upload: Modal is not installed locally"],
+    [/type \/ filename 必须是非空字符串/g, "type / filename must be nonempty strings"],
+    [/本地找不到\(或不在模型目录内\)/g, "Not found locally (or outside model directories)"],
+    [/上传 (\d+) 个模型到 Volume\(共 ~([\d.]+) MB\)/g, "Uploading $1 models to Volume (~$2 MB total)"],
+    [/Modal Volume 块级去重:网上通用大模型秒过,只有新内容真正占上行带宽/g, "Modal Volume block deduplication: shared blocks are skipped; only new content uses upload bandwidth"],
+    [/开始上传 (\d+) 个文件,共 ~([\d.]+) MB\(并行传,传完才有结果\):/g, "Uploading $1 files (~$2 MB total; parallel transfer):"],
+    [/(\d+) 个文件上传完成,共 ~/g, "$1 files uploaded, total ~"],
+    [/\(均速 /g, "(average "],
+    [/另有模型上传进行中,排队等待\(同一时刻只传一个,避免并发撞车\)/g, "Waiting for another model upload (serialized to avoid conflicts)"],
+    [/另有上传进行中,排队等待/g, "Waiting for another upload"],
+    [/上传失败:/g, "Upload failed: "],
+    [/,没上传:/g, "; not uploaded: "],
+    [/,跳过:/g, "; skipped: "],
+    [/(\d+) 个已同步、(\d+) 个已存在跳过、(\d+) 个被拒/g, "$1 synced, $2 already present, $3 rejected"],
+    [/模型同步:/g, "Model sync: "],
+    [/打包上传 (\d+) 个本地节点到 Volume/g, "Packing and uploading $1 local nodes to Volume"],
+    [/代码走 Volume 秒级生效；requirements 变化时只重建依赖层/g, "Volume code updates immediately; only rebuild dependencies when requirements change"],
+    [/云端已是最新,跳过/g, "already up to date in cloud; skipped"],
+    [/(\d+) 个文件,~/g, "$1 files, ~"],
+    [/本地节点同步完成:(\d+) 个上传,(\d+) 个失败/g, "Local node sync complete: $1 uploaded, $2 failed"],
+    [/另有部署进行中,等待后核对私有节点依赖/g, "Waiting for deployment before checking private node dependencies"],
+    [/私有节点依赖同步失败:/g, "Private node dependency sync failed: "],
+    [/节点清单:云端装着、这次计划里没有、也没要求删除的 (\d+) 个已并回\(不会被这次部署删掉\)/g, "Node manifest: merged $1 cloud nodes not listed for removal (retained)"],
+    [/同步 custom_nodes:加 (.*?) \/ 改 (.*?) \/ 删 (.*?) ==/g, "Sync custom_nodes: add $1 / update $2 / remove $3 =="],
+    [/镜像清单现 (\d+) 条,重新部署\(clone \+ 装依赖约 1-3 分钟,别关窗口\)/g, "Image manifest: $1 entries; redeploying (clone and dependencies may take 1–3 min; keep window open)"],
+    [/另有部署\/节点同步进行中,排队等待/g, "Waiting for another deployment or node sync"],
+    [/自动部署已中止:/g, "Automatic deployment aborted: "],
+    [/部署已中止:/g, "Deployment aborted: "],
+    [/它是为私有节点依赖触发的,不替你改公共节点。/g, "This was triggered by private node dependencies and will not change public nodes without approval. "],
+    [/在面板点「推送到云端」确认部署后再提交\(明细见 ComfyUI 控制台\)/g, "Confirm Push to cloud in the panel before resubmitting (details in ComfyUI console)"],
+    [/云端 ComfyUI 版本变了:(.*?)\(跟随本机升级\)。同 seed \/ 同工作流的产物可能与之前不同。/g, "Cloud ComfyUI version changed: $1 (following local update). Same-seed workflow results may differ."],
+  ];
+  for (const [pattern, replacement] of rules) line = line.replace(pattern, replacement);
+  return line;
+}
+
 async function streamPost(path, body, onLine) {
   const res = await bridgeFetch(path, {
     method: "POST",
@@ -764,7 +889,7 @@ async function streamPost(path, body, onLine) {
     if (!line.length) return;
     const m = line.match(/__DEPLOY_DONE__ rc=(\d+)/);
     if (m) { rc = parseInt(m[1], 10); return; }
-    onLine(line);
+    onLine(mbEnglishProgress(line));
   };
   while (true) {
     const { value, done } = await reader.read();
@@ -1296,7 +1421,7 @@ function newProgress(initialStage = "preparing", wfName = null) {
 // =====================================================================
 // 单次跑(submit + poll + fetch_result)
 // =====================================================================
-// GPU:统一全部走 H100 → H200(原生 fallback)。
+// GPU:统一全部走 H100 → A100-80GB(原生 fallback)。
 // 不再按显存分档 —— 之前把小模型(klein 等)丢到 L40S 反而比大模型在 H100 上慢。
 // tier 入参保留(后端兼容),但恒为 "80g" 都指向同一个 H100 worker。
 // =====================================================================
@@ -2055,7 +2180,7 @@ async function runOnceTracked(workflowPrompt, outputNodeIds, ctx, submitGuard, b
   const wfKey = submitGuard?.wfKey;
   const onFront = wfKey == null || activeWorkflowKey() === wfKey;
   if (onFront) {
-    const placed = displayInGraph(outputNodeIds, fetched.outputs);
+    const placed = displayInGraph(outputNodeIds, fetched.outputs, jobId);
     if (!placed && fetched.outputs?.length && !has3d) notify(t("toast.saved_no_node", { sf }), "warn");
   } else if (fetched.outputs?.length) {
     storePendingResult(wfKey, outputNodeIds, fetched.outputs);
@@ -2328,14 +2453,68 @@ function confirmDialog(title, body, okText, cancelText, opts = {}) {
   });
 }
 
+
+// Single RunModal jobs bypass ComfyUI's normal queue widget callbacks.
+// Capture only seed controls from the active graph before the first await.
+function mbCaptureRandomSeedFields(graph) {
+  const modes = new Map();
+  for (const node of (graph?._nodes || [])) {
+    const fields = new Set();
+    for (const widget of (node.widgets || [])) {
+      if (widget.name !== "seed" && widget.name !== "noise_seed") continue;
+      if (widget.linkedWidgets?.some(w => w.value === "randomize")) {
+        fields.add(widget.name);
+      }
+    }
+    if (fields.size) modes.set(String(node.id), fields);
+  }
+  return modes;
+}
+
+function mbRandomSeed() {
+  // 53 bits: exact JSON/JavaScript integer and valid nonnegative ComfyUI seed.
+  const words = crypto.getRandomValues(new Uint32Array(2));
+  return (words[0] & 0x1fffff) * 0x100000000 + words[1];
+}
+
+function mbRandomizeSinglePrompt(prompt, modes, nextSeed = mbRandomSeed) {
+  const result = JSON.parse(JSON.stringify(prompt));
+  const supported = new Set(["KSampler", "KSamplerAdvanced", "RandomNoise", "Seed", "SamplerCustomAdvanced"]);
+  for (const [id, node] of Object.entries(result)) {
+    if (!supported.has(node?.class_type)) continue;
+    const inputs = node.inputs || {};
+    for (const field of ["seed", "noise_seed"]) {
+      const value = inputs[field];
+      // Linked seed inputs are graph references, not scalar seeds.
+      if (typeof value !== "number" || !Number.isInteger(value)) continue;
+      if (value === -1 || modes.get(id)?.has(field)) inputs[field] = nextSeed();
+    }
+  }
+  return result;
+}
+
 async function queueOnModal() {
+  // Share the standard action-bar execution count. Capture it at click time.
+  const inputs = [...document.querySelectorAll('.batch-count input[inputmode="numeric"]')]
+    .filter(el => el.getClientRects().length > 0);
+  const value = inputs.length === 1 ? inputs[0].value.trim() : "";
+  const batchCount = Number(value);
+  if (!/^[0-9]+$/.test(value) || !Number.isSafeInteger(batchCount) || batchCount < 1 || batchCount > 20) {
+    notify("上部の実行回数欄に1〜20を指定してください。", "error");
+    return;
+  }
   // ⭐ 一进来立刻锁定"此刻点的这张图":同步抓工作流身份 + 立即序列化 prompt。
   // 必须在任何 await(fetchConfig / 版本检查)之前——否则那几秒里用户切了 tab,
   // 本任务会懒读到"当前图"=别的工作流,造成并发跨 tab 串台(卡片显示别人的模型上传)。
   const wfName = activeWorkflowName();
   const wfKey = activeWorkflowKey();
   const hasApiNodes = workflowHasApiNodes();
+  const randomSeedFields = mbCaptureRandomSeedFields(app.rootGraph || app.graph);
   const p = await app.graphToPrompt();
+  if (Object.values(p.output || {}).some(n => n?.class_type === "ModalGenerate" || n?.class_type === "ModalLoRA" || n?.class_type === "ModalModelChoice" || n?.class_type === "ModalRecover")) {
+    notify("Modal Generate uses the standard Queue button, not RunModal.", "error");
+    return;
+  }
   const outputNodeIds = findOutputNodes(p.output);
 
   // 没部署/没配置就直接引导去 Setup,别走后面链路再失败
@@ -2397,13 +2576,13 @@ async function queueOnModal() {
       await ensureModelsAvailable(p.output, ctx);
     }
 
-    const batchCount = Math.max(1, parseInt(getSetting("ModalBridge.batchCount", 1), 10));
     log("batch count:", batchCount);
 
     const allOutputs = [];
     for (let i = 0; i < batchCount; i++) {
       const seed = Date.now() % 2147483647 + i * 7919;
-      const promptWithSeed = batchCount > 1 ? reseedPrompt(p.output, seed) : p.output;
+      const promptWithSeed = batchCount > 1 ? reseedPrompt(p.output, seed)
+        : mbRandomizeSinglePrompt(p.output, randomSeedFields);
       const result = await runOnceOnModal(
         promptWithSeed, outputNodeIds, ctx, submitGuard,
         batchCount > 1 ? { current: i + 1, total: batchCount } : null,
@@ -2765,16 +2944,7 @@ async function syncCpuGuessToConfig(value) {
 // 就会和没写的那些分裂成两个同名分类(2026-08-30 踩过)。
 // category 是 [分类, 小节, 显示名];id 不变就不会丢用户已保存的值。
 const SETTINGS = [
-  // 注:GPU 已统一为 H100→H200(原生 fallback),不再有显存档选项。
-  {
-    id: "ModalBridge.batchCount",
-    name: "Batch count",
-    category: ["Modal Bridge", "General", "Batch count"],
-    type: "number",
-    defaultValue: 1,
-    attrs: { min: 1, max: 20, step: 1 },
-    tooltip: t("set.batch"),
-  },
+  // 注:GPU 已统一为 H100→A100-80GB(原生 fallback),不再有显存档选项。
   {
     id: "ModalBridge.pollIntervalSec",
     name: "Poll interval (sec)",
@@ -3176,14 +3346,14 @@ async function openDeployDialog() {
     statusEl.textContent = t("test.running");
     statusEl.style.color = "#9aa";
     logEl.style.display = "block";
-    logEl.textContent = "GET /modal_bridge/health …\n";
+    logEl.textContent = "GET /modal_bridge/health?integrated=1 …\n";
     try {
-      const r = await bridgeFetch("/modal_bridge/health");
+      const r = await bridgeFetch("/modal_bridge/health?integrated=1");
       const data = await r.json();
       // 只打 modal/error,不打 data.config(里面含 token)
-      logEl.textContent += JSON.stringify(data.modal ?? { error: data.error ?? "unknown" }, null, 2) + "\n";
+      logEl.textContent += JSON.stringify({ modal: data.modal, integrated: data.integrated, error: data.error }, null, 2) + "\n";
       logEl.scrollTop = logEl.scrollHeight;
-      if (r.ok && data.ok && data.modal?.healthy) {
+      if (r.ok && data.ok && data.modal?.healthy && data.integrated) {
         const m = data.modal;
         const nodes = Array.isArray(m.custom_nodes) ? m.custom_nodes.length : "?";
         statusEl.textContent = t("test.ok", { ver: m.deployed_version ?? "?", warm: m.warm_containers ?? 0, nodes });

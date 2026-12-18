@@ -117,6 +117,7 @@ def _fake_modal():
             return lambda f: f
 
     m.App = App
+    m.is_local = lambda: False  # legacy worker import, not deployment
     m.Volume = types.SimpleNamespace(from_name=lambda *a, **k: FakeVolume())
     m.Secret = types.SimpleNamespace(from_name=lambda *a, **k: object(), from_dict=lambda d: object())
     m.Dict = types.SimpleNamespace(from_name=lambda *a, **k: FakeDict())

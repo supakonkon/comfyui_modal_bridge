@@ -4,14 +4,14 @@
 容器里的真实凭据向 Modal 控制面发了查询(只读,但读到了用户的生产 app)。新增代码漏桩是迟早的事,
 所以在这里兜底:把控制面地址指向一个必然拒绝连接的本地端口,并换成假凭据 —— 漏桩的调用会立刻失败,
 而不是悄悄出网。离线构建 Image 对象、dump Dockerfile 这类不联网的用法不受影响。
-用 setdefault:CI 或个人想显式指向别处时可以覆盖。
+Always replace real credentials; live cloud checks are not pytest tests.
 """
 import os
 
-os.environ.setdefault("MODAL_SERVER_URL", "http://127.0.0.1:9")
-os.environ.setdefault("MODAL_TOKEN_ID", "ak-test-no-network")
-os.environ.setdefault("MODAL_TOKEN_SECRET", "as-test-no-network")
-os.environ.setdefault("MODAL_CONFIG_PATH", os.devnull)
+os.environ["MODAL_SERVER_URL"] = "http://127.0.0.1:9"
+os.environ["MODAL_TOKEN_ID"] = "ak-test-no-network"
+os.environ["MODAL_TOKEN_SECRET"] = "as-test-no-network"
+os.environ["MODAL_CONFIG_PATH"] = os.devnull
 
 
 import pytest  # noqa: E402

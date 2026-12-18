@@ -13,6 +13,9 @@ dependencies = [
     # ComfyUI Registry 明令「Runtime package installation through subprocess calls
     # is not permitted」,依赖统一由 ComfyUI Manager 装。
     "modal",
+    "numpy",
+    "zstandard",
+    "lz4",
 ]
 
 [project.urls]

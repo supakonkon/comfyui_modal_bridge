@@ -1094,7 +1094,7 @@ function dialogSandbox(routes, extra = {}) {
     setRunReady: () => {}, doHealthCheck: () => {},
     isModalOutage: async () => false,
     bridgeFetch: async (url, o) => {
-      const r = routes[url.split("?")[0]];
+      const r = routes[url] ?? routes[url.split("?")[0]];
       if (!r) throw new Error("unexpected " + url);
       return typeof r === "function" ? r(o) : r;
     },
@@ -1224,7 +1224,7 @@ test("F-P3-5 测试连接遇到 401:说 key 不一致,不说 app 没部署", asy
   const d = await openDialog({
     "/modal_bridge/config": json(200, { modal_workspace: "ws", modal_token_id: "ak-1" }),
     "/modal_bridge/version": json(200, { reachable: false, err_kind: "unauthorized", local: "1" }),
-    "/modal_bridge/health": json(502, { ok: false, error: "Modal /health 401 — bridge key 不对/缺失。点 [Modal Setup] 重新部署会刷新 key" }),
+    "/modal_bridge/health?integrated=1": json(502, { ok: false, error: "Modal /health 401 — bridge key 不对/缺失。点 [Modal Setup] 重新部署会刷新 key" }),
   });
   await d.q("#mb-dep-test").onclick();
   assert(d.q("#mb-dep-status").textContent.startsWith("test.unauthorized"), d.q("#mb-dep-status").textContent);

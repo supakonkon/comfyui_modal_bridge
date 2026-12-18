@@ -2964,9 +2964,20 @@ def test_local_model_folder_types_includes_standard():
 def _comfy_ws():
     """CI 无 requests/websocket 依赖 → 注入空模块桩后 import(只测纯函数,不碰网络)。"""
     sys.path.insert(0, str(ROOT / "modal_app"))
+    import importlib
     for name in ("requests", "websocket"):
-        if name not in sys.modules:
-            sys.modules[name] = types.ModuleType(name)
+        if name in sys.modules:
+            continue
+        try:
+            importlib.import_module(name)
+        except ImportError:
+            stub = types.ModuleType(name)
+            if name == "requests":
+                def unmocked(*args, **kwargs):
+                    raise AssertionError("Unmocked requests call")
+                stub.post = unmocked
+                stub.HTTPError = type("HTTPError", (Exception,), {})
+            sys.modules[name] = stub
     import _comfy_ws
     return _comfy_ws
 
@@ -5121,7 +5132,9 @@ if __name__ == "__main__":
 
         _MISSING = object()
 
-        def setattr(self, target, name, value):
+        def setattr(self, target, name, value, raising=True):
+            if raising and not hasattr(target, name):
+                raise AttributeError(name)
             self._undo.append((target, name, getattr(target, name, self._MISSING)))
             setattr(target, name, value)
 
@@ -5152,11 +5165,22 @@ if __name__ == "__main__":
         try:
             # 极简 fixture:按签名注入 tmp_path / monkeypatch(与 pytest 语义对齐)
             params = inspect.signature(fn).parameters
-            kw = {"monkeypatch": mp} if "monkeypatch" in params else {}
-            if "tmp_path" in params:
-                with tempfile.TemporaryDirectory() as td:
-                    fn(Path(td), **kw)
-            else:
+            with contextlib.ExitStack() as stack:
+                kw = {"monkeypatch": mp} if "monkeypatch" in params else {}
+                if "tmp_path" in params:
+                    kw["tmp_path"] = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+                if "capsys" in params:
+                    import io
+                    stdout, stderr = io.StringIO(), io.StringIO()
+                    stack.enter_context(contextlib.redirect_stdout(stdout))
+                    stack.enter_context(contextlib.redirect_stderr(stderr))
+                    def readouterr():
+                        value = types.SimpleNamespace(out=stdout.getvalue(), err=stderr.getvalue())
+                        for stream in (stdout, stderr):
+                            stream.seek(0)
+                            stream.truncate(0)
+                        return value
+                    kw["capsys"] = types.SimpleNamespace(readouterr=readouterr)
                 fn(**kw)
             print(f"  ✓ {fn.__name__}")
             passed += 1

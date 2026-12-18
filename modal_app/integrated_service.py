@@ -157,6 +157,20 @@ def _check_result(jid, dg, result):
     return meta
 
 
+def _recover_result(c, jid, dg, job):
+    """A worker commits its immutable artifact then returns, without waiting on CPU."""
+    if not job or not job.get("started_at") or job["status"] not in ("running", "failed", "cancelled"):
+        return job
+    transfer.reload()
+    path = _result_path(jid) / "result.json"
+    if path.is_file():
+        result = json.loads(path.read_bytes())
+        _check_result(jid, dg, result)
+        _locked(c.finish, jid, dg, job["call_id"], "completed", result)
+        return _locked(c.status, jid, dg)
+    return job
+
+
 @app.function(**CPU_KW)
 def integrated_control(action, payload=None):
     payload = payload or {}
@@ -177,12 +191,10 @@ def integrated_control(action, payload=None):
         raise ValueError("Invalid integrated job ID")
     if not isinstance(dg, str) or not re.fullmatch(r"[0-9a-f]{64}", dg):
         raise ValueError("Invalid request digest")
-    if action == "missing":
-        return _locked(c.missing, jid, dg)
-    if action == "publish":
-        return _locked(c.publish, jid, dg, payload["upload_id"], payload["manifest"])
     if action == "prepare":
-        return _locked(c.prepare, jid, dg, payload.get("half_life_days", 14))
+        return _locked(c.prepare, jid, dg, payload.get("half_life_days", 14), payload.get("staged"))
+    if action == "abort_preparation":
+        return _locked(c.abort_preparation, jid, dg)
     if action == "begin_compute":
         return _locked(c.begin_compute, jid, dg, payload["call_id"])
     if action == "finish":
@@ -203,34 +215,32 @@ def integrated_control(action, payload=None):
                 pass
         return job
     if action == "status":
-        job = _locked(c.status, jid, dg)
-        if job and job["status"] == "running":
-            # Recover a committed result even if the worker died before finish().
-            transfer.reload()
-            path = _result_path(jid) / "result.json"
-            if path.is_file():
-                result = json.loads(path.read_bytes())
-                _check_result(jid, dg, result)
-                _locked(c.finish, jid, dg, job["call_id"], "completed", result)
-                job = _locked(c.status, jid, dg)
+        job = _recover_result(c, jid, dg, _locked(c.status, jid, dg))
         if job and job["status"] in ("submitting", "queued", "running", "unknown") and job.get("call_id"):
-            # A terminal call is positive evidence that no GPU execution can still be running.
             try:
-                modal.FunctionCall.from_id(job["call_id"]).get(timeout=0)
+                output = modal.FunctionCall.from_id(job["call_id"]).get(timeout=0)
             except modal.exception.FunctionTimeoutError:
-                _locked(c.reconcile_terminal, jid, dg, job["call_id"], "failed")
+                job = _recover_result(c, jid, dg, _locked(c.status, jid, dg))
+                if job["status"] in ("submitting", "queued", "running", "unknown"):
+                    _locked(c.reconcile_terminal, jid, dg, job["call_id"], "failed")
             except (TimeoutError, modal.exception.TimeoutError):
                 pass
             except modal.exception.InputCancellation:
-                _locked(c.reconcile_terminal, jid, dg, job["call_id"], "cancelled")
+                job = _recover_result(c, jid, dg, _locked(c.status, jid, dg))
+                if job["status"] in ("submitting", "queued", "running", "unknown"):
+                    _locked(c.reconcile_terminal, jid, dg, job["call_id"], "cancelled")
             except Exception:
-                # Ambiguous SDK errors (network, permission, expired result) are not proof.
+                # An SDK/transport error is not terminal evidence.
                 pass
             else:
-                # A returned worker without a committed result cannot be submitted again.
-                if job["status"] != "running" or not (_result_path(jid) / "result.json").is_file():
+                # The output may have committed AFTER the first reload above.
+                job = _recover_result(c, jid, dg, _locked(c.status, jid, dg))
+                if (job["status"] in ("submitting", "queued", "running", "unknown")
+                        and not (isinstance(output, dict) and output.get("completed") is True)):
                     _locked(c.reconcile_terminal, jid, dg, job["call_id"],
                             "cancelled" if job["cancel_requested"] else "failed")
+                # Success without visible artifact stays unresolved, never a
+                # false failure or a reason to submit a second GPU job.
             job = _locked(c.status, jid, dg)
         return job
     if action == "submit":
@@ -265,6 +275,7 @@ def _control(action, payload):
 
 def _run(request):
     global _NODES
+    entry_mono, entry_epoch = time.monotonic(), time.time()
     jid, dg = request["job_id"], request_digest(request)
     cid = modal.current_function_call_id()
     identity = {"job_id": jid, "digest": dg, "call_id": cid}
@@ -274,7 +285,6 @@ def _run(request):
     try:
         if request["runtime_version"] != RUNTIME_ID:
             raise RuntimeError("Runtime changed")
-        begin = time.monotonic()
         transfer.reload()
         models.reload()
         # Only the six reviewed SnapRef modules are imported, not all custom nodes.
@@ -301,11 +311,17 @@ def _run(request):
             folder = ROOT / "_assets/v1" / aid[:2] / aid
             return json.loads((folder / "manifest.json").read_bytes()), (folder / "data").read_bytes()
         from gpu_runtime import generate
-        manifest, blob, timings = generate(_NODES, request, read_asset, snap_class)
+        sampling_elapsed = None
+        def progress(stage):
+            nonlocal sampling_elapsed
+            if stage == "sampling":
+                sampling_elapsed = time.monotonic() - entry_mono
+        manifest, blob, timings = generate(_NODES, request, read_asset, snap_class, progress=progress)
         import torch
         result = dict(job_id=jid, request_digest=dg, manifest=manifest,
                       timings_s=timings, gpu=torch.cuda.get_device_name(),
-                      worker_s=time.monotonic() - begin)
+                      worker_entered_at=entry_epoch, sampling_start_s=sampling_elapsed,
+                      worker_s=time.monotonic() - entry_mono)
         persistence_started = True
         folder = _result_path(jid)
         folder.mkdir(parents=True, exist_ok=True)
@@ -323,8 +339,12 @@ def _run(request):
         except Exception:
             pass
         raise
-    # Do not mark a successfully committed image failed if the receipt update fails.
-    _control("finish", dict(identity, status="completed", result=result))
+    # No blocking CPU verification/receipt RPC while holding a GPU.
+    # NAS status recovers the committed artifact and advances the journal.
+    print("[modal_bridge] integrated worker trace:", json.dumps({
+        "job_id": jid, "gpu": result["gpu"], "elapsed_s": time.monotonic() - entry_mono,
+        "sampling_start_s": sampling_elapsed, "output_payload_bytes": len(blob),
+        "images": manifest["asset"]["shape"][0]}, separators=(",", ":")), flush=True)
     return {"completed": True, "job_id": jid}
 
 

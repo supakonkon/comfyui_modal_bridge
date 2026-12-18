@@ -94,18 +94,18 @@ class IntegratedTest(unittest.TestCase):
             manifest, blob = encode(np.zeros((1,16,16,3), dtype=np.float32), "BHWC")
             r = request(manifest["asset"])
             jid, dg, aid = r["job_id"], request_digest(r), manifest["asset"]["id"]
-            self.assertTrue(a.reserve(r)["new"])
+            self.assertEqual(a.reserve(r)["missing"], [aid])
             self.assertFalse(b.reserve(r)["new"])
-            self.assertEqual(b.missing(jid, dg)["missing"], [aid])
+            self.assertEqual(b.reserve(r)["missing"], [aid])
             with a.transaction():
                 with self.assertRaises(Busy):
                     b.status(jid, dg)
             stage = root / "_staging" / ("c"*64)
             stage.mkdir(parents=True)
             (stage / "data").write_bytes(blob)
-            self.assertTrue(a.publish(jid, dg, "c"*64, manifest)["published"])
             self.assertEqual(a.gc(max_entries=0), [])
-            self.assertEqual(a.prepare(jid, dg)["status"], "prepared")
+            self.assertEqual(a.prepare(jid, dg, staged=[{"upload_id": "c"*64, "manifest": manifest}])["status"], "prepared")
+            self.assertFalse(stage.exists())
             self.assertTrue(a.begin_spawn(jid, dg))
             self.assertFalse(b.begin_spawn(jid, dg))
             self.assertEqual(b.observe_spawn(jid, dg)["status"], "unknown")
@@ -121,6 +121,50 @@ class IntegratedTest(unittest.TestCase):
             conflict["sampling"]["seed"] = 43
             self.assertIn("error", b.reserve(conflict))
             self.assertNotIn(LOCK, lock)
+
+    def test_cache_reuse_and_corruption_repair_before_gpu_submission(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            c = Coordinator(root, Volume(), Dict())
+            manifest, blob = encode(np.zeros((1, 16, 16, 3), dtype=np.float32), "BHWC")
+            aid = manifest["asset"]["id"]
+            r = request(manifest["asset"])
+            def stage(upload):
+                path = root / "_staging" / upload
+                path.mkdir(parents=True)
+                (path / "data").write_bytes(blob)
+                return {"upload_id": upload, "manifest": manifest}
+            dg = request_digest(r)
+            self.assertEqual(c.reserve(r)["missing"], [aid])
+            self.assertEqual(c.prepare(r["job_id"], dg, staged=[stage("c"*64)])["status"], "prepared")
+            r["job_id"] = "d"*64
+            dg = request_digest(r)
+            self.assertEqual(c.reserve(r)["missing"], [])
+            self.assertEqual(c.prepare(r["job_id"], dg, staged=[])["status"], "prepared")
+            path = c.asset_path(aid) / "data"
+            path.write_bytes(bytes([blob[0] ^ 1]) + blob[1:])
+            r["job_id"] = "e"*64
+            dg = request_digest(r)
+            self.assertEqual(c.reserve(r)["missing"], [aid])
+            self.assertFalse(c.begin_spawn(r["job_id"], dg))
+            self.assertEqual(c.prepare(r["job_id"], dg, staged=[stage("f"*64)])["status"], "prepared")
+            self.assertEqual(path.read_bytes(), blob)
+            self.assertTrue(c.begin_spawn(r["job_id"], dg))
+
+    def test_terminal_status_does_not_discard_late_committed_result(self):
+        with tempfile.TemporaryDirectory() as temp:
+            c = Coordinator(temp, Volume(), Dict())
+            r = request()
+            jid, dg = r["job_id"], request_digest(r)
+            c.reserve(r)
+            c.prepare(jid, dg)
+            c.begin_spawn(jid, dg)
+            c.begin_compute(jid, dg, "fc-original")
+            self.assertTrue(c.reconcile_terminal(jid, dg, "fc-original", "cancelled"))
+            self.assertFalse(c.finish(jid, dg, "fc-other", "completed", {"mock": True}))
+            self.assertTrue(c.finish(jid, dg, "fc-original", "completed", {"mock": True}))
+            self.assertEqual(c.status(jid, dg)["status"], "completed")
+            self.assertFalse(c.begin_spawn(jid, dg))
 
     def test_clean_lock_recovery_requires_terminal_owner(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -240,6 +284,33 @@ class RecoveryTest(unittest.TestCase):
         for k in list(sys.modules):
             if k == name or k.startswith(name + "."):
                 del sys.modules[k]
+
+    def test_model_selection_never_combines_exclusive_lora_and_snapref(self):
+        # Import the actual node without CUDA/ComfyUI; only the pure selection
+        # and its lazy dependency contract are under test here.
+        comfy = types.ModuleType("comfy")
+        comfy.__path__ = []
+        comfy.samplers = types.ModuleType("comfy.samplers")
+        comfy.utils = types.ModuleType("comfy.utils")
+        execution = types.ModuleType("comfy_execution")
+        execution.__path__ = []
+        execution.utils = types.ModuleType("comfy_execution.utils")
+        execution.utils.get_executing_context = lambda: None
+        with patch.dict(sys.modules, {"comfy": comfy, "comfy.samplers": comfy.samplers,
+                                      "comfy.utils": comfy.utils, "comfy_execution": execution,
+                                      "comfy_execution.utils": execution.utils,
+                                      "torch": types.ModuleType("torch"),
+                                      "folder_paths": types.ModuleType("folder_paths")}):
+            module = importlib.import_module("_integrated_nas_test.integrated_node")
+            node = module.ModalModelChoice()
+            prompt = types.SimpleNamespace(get_node=lambda _: {"inputs": {"loras_1": [1, 0], "loras_2": [2, 0]}})
+            labels = dict(snapref_choice="ref", choice_1="one", choice_2="two", choice_3="")
+            self.assertEqual(node.check_lazy_status("two", **labels, unique_id="3", dynprompt=prompt), ["loras_2"])
+            self.assertEqual(node.check_lazy_status("ref", **labels, unique_id="3", dynprompt=prompt), [])
+            self.assertEqual(node.select("ref", **labels, loras_1=[{"name": "a"}]), ([], True))
+            self.assertEqual(node.select("two", **labels, loras_1=[{"name": "a"}], loras_2=[{"name": "b"}]), ([{"name": "b"}], False))
+            with self.assertRaises(ValueError):
+                node.select("unknown", **labels)
 
     def test_setup_health_checks_deployed_code_and_tiers_without_spawn(self):
         cfg = dict(modal_app_name="mock", modal_volume_name="models",

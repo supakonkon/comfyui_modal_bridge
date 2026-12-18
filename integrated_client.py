@@ -2,6 +2,7 @@
 from __future__ import annotations
 import hashlib
 import io
+import json
 from pathlib import Path
 import threading
 import time
@@ -151,24 +152,20 @@ class Client:
                     if snapref_hashes() != request["snapref"]["source_hashes"]:
                         raise RuntimeError("SnapRef changed during preparation")
 
-    def _prepare_assets(self, request, identity):
-        missing = self.call("missing", identity)["missing"]
-        staged = {}
+    def _prepare_assets(self, missing, identity):
+        staged = []
+        payload_bytes = 0
         if missing:
             with self.volume.batch_upload() as batch:
                 for aid in missing:
                     manifest, blob = self.cache.asset(aid)
                     upload = uuid.uuid4().hex + uuid.uuid4().hex
                     batch.put_file(io.BytesIO(blob), "/_staging/" + upload + "/data")
-                    staged[aid] = (upload, manifest)
-            for upload, manifest in staged.values():
-                self.call("publish", identity, upload_id=upload, manifest=manifest)
-                try:
-                    self.volume.remove_file("/_staging/" + upload, recursive=True)
-                except Exception:
-                    print("[modal_bridge] Integrated staging cleanup deferred:", upload)
-        return self.call("prepare", identity,
-                         half_life_days=float(self.cfg.get("asset_cache_frequency_half_life_days", 14)))
+                    staged.append({"upload_id": upload, "manifest": manifest})
+                    payload_bytes += len(blob)
+        result = self.call("prepare", identity, staged=staged,
+                           half_life_days=float(self.cfg.get("asset_cache_frequency_half_life_days", 14)))
+        return result, payload_bytes
 
     def _gc(self):
         policy = dict(half_life_days=float(self.cfg.get("asset_cache_frequency_half_life_days", 14)),
@@ -244,9 +241,11 @@ class Client:
             return client._receive(jid, dg, remote)
         raise RuntimeError("Existing job " + jid + " is " + state + "; recovery never submits GPU work")
 
-    def generate(self, request, encoded, history=(), accepted=None, progress=None):
+    def generate(self, request, encoded, history=(), accepted=None, progress=None, started_at=None):
         from comfy.model_management import throw_exception_if_processing_interrupted
         from comfy.model_management import InterruptProcessingException
+        started_at = time.monotonic() if started_at is None else started_at
+        trace = {"asset_hits": None, "asset_misses": None, "upload_payload_bytes": None}
         request["runtime_version"] = self.health["runtime_id"]
         request["gpu_tier"] = self.tier
         dg, jid = request_digest(request), request["job_id"]
@@ -270,14 +269,20 @@ class Client:
             throw_exception_if_processing_interrupted()
             if progress:
                 progress(stage)
+        owned_preparation = False
         try:
             report("preparing")
             job = self.call("reserve", request=request)
             state = job["status"]
             if state == "preparing":
+                owned_preparation = bool(job.get("new"))
                 self.prepare_models(request)
-                self._prepare_assets(request, identity)
-                state = "prepared"
+                prepared, payload_bytes = self._prepare_assets(job["missing"], identity)
+                state = prepared["status"]
+                owned_preparation = False
+                trace.update(asset_hits=len(job["assets"]) - len(job["missing"]),
+                             asset_misses=len(job["missing"]), upload_payload_bytes=payload_bytes,
+                             ready_s=time.monotonic() - started_at)
             if state == "prepared" and self.cache.status(jid, dg) not in ("submitting", "unknown", "queued", "running"):
                 report("submitting")
                 self.cache.status(jid, dg, "submitting")
@@ -333,7 +338,17 @@ class Client:
                     raise RuntimeError("Modal job " + jid + " " + state)
                 if state in ("completed", "received"):
                     report("fetching")
+                    meta = job.get("result") or {}
                     result = self._receive(jid, dg, job)
+                    trace.update(job_id=jid, gpu=meta.get("gpu"), tier=self.tier,
+                                 receive_s=time.monotonic() - started_at,
+                                 output_payload_bytes=(meta.get("manifest") or {}).get("byte_length"),
+                                 worker_entered_at=meta.get("worker_entered_at"),
+                                 worker_sampling_start_s=meta.get("sampling_start_s"),
+                                 worker_before_commit_s=meta.get("worker_s"),
+                                 worker_stages_s=meta.get("timings_s"), images=int(result.shape[0]))
+                    print("[modal_bridge] integrated job trace:",
+                          json.dumps(trace, separators=(",", ":")), flush=True)
                     self._gc()
                     return result
                 time.sleep(max(0.5, float(self.cfg.get("poll_interval_sec", 1.5))))
@@ -346,6 +361,17 @@ class Client:
                     self.cache.status(jid, dg, job["status"])
             finally:
                 raise
+        except Exception:
+            if owned_preparation:
+                try:
+                    job = self.call("abort_preparation", identity)
+                    if job and job["status"] in _TERMINAL:
+                        self.cache.status(jid, dg, job["status"])
+                except Exception:
+                    # The original error remains authoritative; never release
+                    # local pins if the coordinator outcome is uncertain.
+                    pass
+            raise
 
 
 def encode_inputs(values):

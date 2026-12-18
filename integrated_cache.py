@@ -6,6 +6,7 @@ payloads are derived tensor representations; originals are never modified.
 """
 from __future__ import annotations
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -83,10 +84,17 @@ class LocalCache:
                 manifest, blob = encoded[aid]
                 if manifest["asset"] != descriptor:
                     raise ValueError("Local asset descriptor mismatch")
-                existing = db.execute("SELECT manifest,frequency,score_at FROM assets WHERE id=?", (aid,)).fetchone()
+                existing = db.execute("SELECT manifest,frequency,score_at,data FROM assets WHERE id=?", (aid,)).fetchone()
                 if existing:
-                    if json.loads(existing[0])["asset"] != descriptor:
+                    old = json.loads(existing[0])
+                    if old["asset"] != descriptor:
                         raise ValueError("Existing local asset descriptor mismatch")
+                    if (len(existing[3]) != old["byte_length"]
+                            or hashlib.sha256(existing[3]).hexdigest() != old["sha256"]):
+                        # The current Queue already supplied the original tensor.
+                        # Repair derived cache bytes, not the source image.
+                        db.execute("UPDATE assets SET manifest=?,data=? WHERE id=?",
+                                   (canonical(manifest), blob, aid))
                     f = existing[1] * 2**(-max(0, now-existing[2])/(86400*half_life_days)) + 1
                     db.execute("UPDATE assets SET frequency=?,score_at=?,last_used=? WHERE id=?", (f, now, now, aid))
                 else:

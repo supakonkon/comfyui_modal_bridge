@@ -1,6 +1,7 @@
 """Standard ComfyUI Queue entry point for fixed remote image generation."""
 from __future__ import annotations
 import hashlib
+import time
 
 import folder_paths
 import torch
@@ -54,6 +55,49 @@ class ModalLoRA:
         if enabled and (strength_model or strength_clip):
             loras.append(dict(name=name, strength_model=strength_model, strength_clip=strength_clip))
         return (loras,)
+
+
+class ModalModelChoice:
+    """Keep a string-selected model branch and its SnapRef flag in agreement."""
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "selection": ("STRING", {"forceInput": True}),
+            "snapref_choice": ("STRING", {"default": "SnapRef"}),
+            **{f"choice_{i}": ("STRING", {"default": ""}) for i in range(1, 4)},
+        }, "optional": {f"loras_{i}": ("MODAL_LORAS", {"lazy": True}) for i in range(1, 4)},
+                "hidden": {"unique_id": "UNIQUE_ID", "dynprompt": "DYNPROMPT"}}
+
+    RETURN_TYPES = ("MODAL_LORAS", "BOOLEAN")
+    RETURN_NAMES = ("loras", "snapref_enabled")
+    FUNCTION = "select"
+    CATEGORY = "Modal Bridge"
+
+    @staticmethod
+    def _branch(selection, snapref_choice, choice_1, choice_2, choice_3):
+        labels = [snapref_choice, choice_1, choice_2, choice_3]
+        assigned = [label for label in labels if label]
+        if not snapref_choice or len(set(assigned)) != len(assigned):
+            raise ValueError("Set unique, exact model-choice labels")
+        if not selection or selection not in assigned:
+            raise ValueError("No Modal model branch for the selected label")
+        return labels.index(selection)
+
+    def check_lazy_status(self, selection, snapref_choice, choice_1, choice_2, choice_3,
+                          unique_id, dynprompt, **kwargs):
+        branch = self._branch(selection, snapref_choice, choice_1, choice_2, choice_3)
+        key = f"loras_{branch}"
+        connected = dynprompt.get_node(str(unique_id))["inputs"]
+        return [key] if branch and key in connected and kwargs.get(key) is None else []
+
+    def select(self, selection, snapref_choice, choice_1, choice_2, choice_3, **kwargs):
+        branch = self._branch(selection, snapref_choice, choice_1, choice_2, choice_3)
+        if not branch:
+            return ([], True)
+        key = f"loras_{branch}"
+        if kwargs.get(key) is None:
+            raise ValueError("Selected model branch has no Modal LoRA descriptor")
+        return (kwargs[key], False)
 
 
 class ModalGenerate:
@@ -122,6 +166,7 @@ class ModalGenerate:
                 (k not in kwargs or all(v is None for v in kwargs[k]))]
 
     def generate(self, unique_id, dynprompt, execution_list, **kwargs):
+        started_at = time.monotonic()
         ctx = get_executing_context()
         if ctx is None or not ctx.prompt_id:
             raise RuntimeError("Modal Generate requires the standard ComfyUI Queue")
@@ -180,7 +225,8 @@ class ModalGenerate:
                     client.cache.mark_history_done(jid, dg)
                 except Exception as exc:
                     print("[modal_bridge] pending history deferred:", type(exc).__name__, flush=True)
-        result = client.generate(request, encoded, history=history, accepted=accepted, progress=progress)
+        result = client.generate(request, encoded, history=history, accepted=accepted,
+                                 progress=progress, started_at=started_at)
         bar.update_absolute(5, 5)
         return (torch.from_numpy(result),)
 
@@ -210,5 +256,7 @@ class ModalRecover:
         return (torch.from_numpy(Client.recover(job_id.strip(), accepted=accepted)),)
 
 
-NODE_CLASS_MAPPINGS = {"ModalGenerate": ModalGenerate, "ModalLoRA": ModalLoRA, "ModalRecover": ModalRecover}
-NODE_DISPLAY_NAME_MAPPINGS = {"ModalGenerate": "Modal Generate", "ModalLoRA": "Modal LoRA", "ModalRecover": "Modal Recover Result"}
+NODE_CLASS_MAPPINGS = {"ModalGenerate": ModalGenerate, "ModalLoRA": ModalLoRA,
+                       "ModalModelChoice": ModalModelChoice, "ModalRecover": ModalRecover}
+NODE_DISPLAY_NAME_MAPPINGS = {"ModalGenerate": "Modal Generate", "ModalLoRA": "Modal LoRA",
+                              "ModalModelChoice": "Modal Model Choice", "ModalRecover": "Modal Recover Result"}

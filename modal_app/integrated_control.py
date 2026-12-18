@@ -7,6 +7,7 @@ Do not mount this as a writable SQLite database across containers.
 """
 from __future__ import annotations
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -137,48 +138,31 @@ class Coordinator:
             raise ValueError("Invalid asset ID")
         return self.root / "_assets/v1" / asset_id[:2] / asset_id
 
-    def missing(self, jid, digest):
-        with self.transaction() as state:
-            job = self._job(state, jid, digest)
-            if not job or job["status"] != "preparing":
-                return {"error": "job not preparing"}
-            return {"missing": [aid for aid in job["assets"]
-                    if aid not in state["assets"]
-                    or state["assets"][aid].get("deleting")
-                    or not self.asset_path(aid).is_dir()]}
+    def _asset_present(self, state, aid, verify_bytes=False):
+        entry = state["assets"].get(aid)
+        if not entry or entry.get("deleting"):
+            return False
+        target = self.asset_path(aid)
+        manifest = entry["manifest"]
+        try:
+            if json.loads((target / "manifest.json").read_bytes()) != manifest:
+                return False
+            data = target / "data"
+            if data.stat().st_size != manifest["byte_length"]:
+                return False
+            if verify_bytes:
+                checksum = hashlib.sha256()
+                with data.open("rb") as stream:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        checksum.update(chunk)
+                if checksum.hexdigest() != manifest["sha256"]:
+                    return False
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+        return True
 
-    def publish(self, jid, digest, upload_id, manifest):
-        """Only a reserved asset can be published; its pin precedes WAN staging."""
-        if not isinstance(upload_id, str) or not HEX.fullmatch(upload_id):
-            raise ValueError("Invalid staging ID")
-        asset_id = manifest["asset"]["id"]
-        target = self.asset_path(asset_id)
-        with self.transaction() as state:
-            job = self._job(state, jid, digest)
-            if not job or job["status"] != "preparing" or job["descriptors"].get(asset_id) != manifest["asset"]:
-                return {"error": "asset not reserved"}
-            entry = state["assets"].get(asset_id)
-            if entry and not entry.get("deleting") and target.is_dir():
-                if entry["manifest"]["asset"] != manifest["asset"]:
-                    return {"error": "descriptor conflict"}
-                return {"published": True, "existing": True}
-            staged = self.root / "_staging" / upload_id / "data"
-            try:
-                blob = staged.read_bytes()
-                decode(manifest, blob)
-            except (ValueError, OSError, KeyError, TypeError) as exc:
-                return {"error": "invalid staged object: " + type(exc).__name__}
-            self._mark_dirty()
-            target.mkdir(parents=True, exist_ok=True)
-            for name, data in (("data", blob), ("manifest.json", canonical(manifest))):
-                temp = target / (".tmp-" + uuid.uuid4().hex)
-                temp.write_bytes(data)
-                os.replace(temp, target / name)
-            self.volume.commit()
-            state["assets"][asset_id] = {"manifest": manifest, "frequency": 0.0,
-                "last_used": 0.0, "score_at": time.time()}
-            self.save(state)
-            return {"published": True, "existing": False}
+    def _missing(self, state, job):
+        return [aid for aid in job["assets"] if not self._asset_present(state, aid, verify_bytes=True)]
 
     def reserve(self, request):
         """Pin all requested IDs, even misses, before staging or GC can run."""
@@ -192,7 +176,10 @@ class Coordinator:
             if previous:
                 if previous["digest"] != digest:
                     return {"error": "request digest conflict"}
-                return {"new": False, **previous}
+                response = {"new": False, **previous}
+                if previous["status"] == "preparing":
+                    response["missing"] = self._missing(state, previous)
+                return response
             for aid, descriptor in assets.items():
                 entry = state["assets"].get(aid)
                 if entry and entry["manifest"]["asset"] != descriptor:
@@ -201,33 +188,82 @@ class Coordinator:
                        descriptors=assets, created_at=time.time(), call_id=None,
                        cancel_requested=False)
             state["jobs"][jid] = job
+            missing = self._missing(state, job)
             self.save(state)
-            return {"new": True, **job}
+            return {"new": True, **job, "missing": missing}
 
-    def prepare(self, jid, digest, half_life_days=14):
-        """Count each asset once per job, only after all assets are published."""
+    def prepare(self, jid, digest, half_life_days=14, staged=None):
+        """Publish all misses and prepare once, under the same journal lock.
+
+        The NAS uploads the batch before calling this method. Validate the
+        entire set before touching the Volume. Existing valid objects can be
+        shared by overlapping jobs without replacing or recounting them.
+        """
         if not math.isfinite(half_life_days) or half_life_days <= 0:
             raise ValueError("Invalid frequency half-life")
+        staged = [] if staged is None else staged
+        if not isinstance(staged, list):
+            raise ValueError("Invalid staged batch")
         with self.transaction() as state:
             job = self._job(state, jid, digest)
             if not job:
                 return {"error": "unknown job or digest"}
             if job["status"] != "preparing":
                 return dict(job)
+            uploads = {}
+            upload_ids = set()
+            for item in staged:
+                upload, manifest = item["upload_id"], item["manifest"]
+                aid = manifest["asset"]["id"]
+                if (not isinstance(upload, str) or not HEX.fullmatch(upload)
+                        or upload in upload_ids or aid in uploads
+                        or job["descriptors"].get(aid) != manifest["asset"]):
+                    return {"error": "invalid staged batch identity"}
+                upload_ids.add(upload)
+                uploads[aid] = (upload, manifest)
+            replacements = {}
             for aid, descriptor in job["descriptors"].items():
                 entry = state["assets"].get(aid)
-                if not entry or entry.get("deleting") or not self.asset_path(aid).is_dir():
-                    return {"error": "asset not published", "asset": aid}
-                if entry["manifest"]["asset"] != descriptor:
+                if entry and entry["manifest"]["asset"] != descriptor:
                     return {"error": "asset descriptor conflict"}
+                if self._asset_present(state, aid, verify_bytes=aid in uploads):
+                    continue
+                if aid not in uploads:
+                    return {"error": "asset no longer present; reserve again", "asset": aid}
+                upload, manifest = uploads[aid]
+                source = self.root / "_staging" / upload / "data"
+                try:
+                    blob = source.read_bytes()
+                    decode(manifest, blob)
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    return {"error": "invalid staged object: " + type(exc).__name__}
+                replacements[aid] = (source, manifest)
             now = time.time()
+            self._mark_dirty()
+            for aid, (source, manifest) in replacements.items():
+                target = self.asset_path(aid)
+                target.mkdir(parents=True, exist_ok=True)
+                temp = target / (".manifest-" + uuid.uuid4().hex)
+                temp.write_bytes(canonical(manifest))
+                os.replace(source, target / "data")
+                os.replace(temp, target / "manifest.json")
+                entry = state["assets"].get(aid, {})
+                entry.update(manifest=manifest, frequency=entry.get("frequency", 0.0),
+                             last_used=entry.get("last_used", 0.0), score_at=entry.get("score_at", now))
+                entry.pop("deleting", None)
+                state["assets"][aid] = entry
             for aid in job["assets"]:
                 entry = state["assets"][aid]
                 elapsed = max(0.0, now - entry["score_at"])
                 entry["frequency"] = entry["frequency"] * 2**(-elapsed/(86400*half_life_days)) + 1
                 entry.update(last_used=now, score_at=now)
+            for upload in upload_ids:
+                source_dir = self.root / "_staging" / upload
+                if source_dir.exists():
+                    shutil.rmtree(source_dir)
             job.update(status="prepared", prepared_at=now)
             job.pop("descriptors", None)
+            # One Volume commit publishes the objects and the prepared journal.
             self.save(state)
             return dict(job)
 
@@ -238,6 +274,17 @@ class Coordinator:
         if not job or job["digest"] != digest:
             return None
         return job
+
+    def abort_preparation(self, jid, digest):
+        """Release pins only before begin_spawn, under its same lock."""
+        with self.transaction() as state:
+            job = self._job(state, jid, digest)
+            if not job:
+                return None
+            if job["status"] in ("preparing", "prepared"):
+                job.update(status="failed", completed_at=time.time())
+                self.save(state)
+            return dict(job)
 
     def begin_spawn(self, jid, digest):
         with self.transaction() as state:
@@ -288,7 +335,13 @@ class Coordinator:
             raise ValueError("Result manifest required")
         with self.transaction() as state:
             job = self._job(state, jid, digest)
-            if not job or job["status"] != "running" or job["call_id"] != call_id:
+            if not job or job["call_id"] != call_id:
+                return False
+            # A Volume commit may become visible after a terminal SDK result
+            # or cancellation. Recover the immutable result, not a new run.
+            late_result = (status == "completed" and job["status"] in ("failed", "cancelled")
+                           and job.get("started_at") and not job.get("result"))
+            if job["status"] != "running" and not late_result:
                 return False
             job.update(status=status, completed_at=time.time(), result=result)
             self.save(state)

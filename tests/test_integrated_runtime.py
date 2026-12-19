@@ -504,7 +504,9 @@ class RecoveryTest(unittest.TestCase):
             {"status": "running", "progress": {"stage": "sampling", "step": 1, "total": 8}},
             {"status": "running", "progress": {"stage": "sampling", "step": 5, "total": 8}},
             {"status": "completed", "result": {"job_id": self.jid, "request_digest": self.dg,
-                                               "manifest": self.manifest}},
+                                               "manifest": self.manifest,
+                                               "setup_timings_s": {"begin_compute": 1.0, "bootstrap": 9.0},
+                                               "cold_runtime": True, "snapref_cache_hit": False}},
         ])
         actions, reports = [], []
         class FakeClient(self.client.Client):
@@ -537,6 +539,10 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(result.tobytes(), self.arr.tobytes())
         self.assertEqual([d["step"] for _, d in reports if d], [1, 5])
         self.assertEqual(actions, ["reserve", "submit", "status", "status", "status", "ack"])
+        execution = json.loads(self.cache.settings(self.jid))["execution"]
+        self.assertEqual(execution["setup_timings_s"], {"begin_compute": 1.0, "bootstrap": 9.0})
+        self.assertIs(execution["cold_runtime"], True)
+        self.assertIs(execution["snapref_cache_hit"], False)
 
     def test_local_receipt_does_not_construct_modal_client(self):
         self.cache.save_result(self.jid, self.dg, self.manifest, self.blob)

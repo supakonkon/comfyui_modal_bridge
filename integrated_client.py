@@ -198,7 +198,8 @@ class Client:
             raise RuntimeError("Modal result identity mismatch")
         blob = b"".join(self.volume.read_file("/_integrated_outputs/" + jid + "/data"))
         execution = {k: meta[k] for k in ("gpu", "comfyui_tag", "timings_s", "worker_entered_at",
-                                          "sampling_start_s", "worker_s") if k in meta}
+                                          "sampling_start_s", "worker_s", "setup_timings_s",
+                                          "cold_runtime", "snapref_cache_hit") if k in meta}
         execution["result_shape"] = meta["manifest"]["asset"]["shape"]
         result = self.cache.save_result(jid, dg, meta["manifest"], blob, metadata=execution)
         try:
@@ -362,7 +363,11 @@ class Client:
                                  worker_entered_at=meta.get("worker_entered_at"),
                                  worker_sampling_start_s=meta.get("sampling_start_s"),
                                  worker_before_commit_s=meta.get("worker_s"),
-                                 worker_stages_s=meta.get("timings_s"), images=int(result.shape[0]))
+                                 worker_stages_s=meta.get("timings_s"),
+                                 worker_setup_s=meta.get("setup_timings_s"),
+                                 worker_cold_runtime=meta.get("cold_runtime"),
+                                 worker_snapref_cache_hit=meta.get("snapref_cache_hit"),
+                                 images=int(result.shape[0]))
                     print("[modal_bridge] integrated job trace:",
                           json.dumps(trace, separators=(",", ":")), flush=True)
                     self._gc()

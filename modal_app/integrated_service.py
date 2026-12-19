@@ -288,11 +288,22 @@ def _control(action, payload):
 def _run(request):
     global _NODES
     entry_mono, entry_epoch = time.monotonic(), time.time()
+    setup_timings = {}
+    setup_checkpoint = entry_mono
+
+    def mark_setup(stage):
+        nonlocal setup_checkpoint
+        now = time.monotonic()
+        setup_timings[stage] = now - setup_checkpoint
+        setup_checkpoint = now
+
     jid, dg = request["job_id"], request_digest(request)
     cid = modal.current_function_call_id()
     identity = {"job_id": jid, "digest": dg, "call_id": cid}
+    mark_setup("identity")
     if not _control("begin_compute", identity):
         return {"duplicate_or_cancelled": True}
+    mark_setup("begin_compute")
     persistence_started = False
     publisher = None
     try:
@@ -305,28 +316,39 @@ def _run(request):
             pass
         if request["runtime_version"] != RUNTIME_ID:
             raise RuntimeError("Runtime changed")
+        mark_setup("progress_init")
         transfer.reload()
+        mark_setup("transfer_reload")
         models.reload()
+        mark_setup("models_reload")
         # Only the six reviewed SnapRef modules are imported, not all custom nodes.
         hashes = request["snapref"]["source_hashes"]
         snap_class = None
-        if _NODES is None:
+        cold_runtime = _NODES is None
+        if cold_runtime:
             from gpu_runtime import bootstrap
             _NODES = bootstrap(DISABLE_DYNAMIC, MODELS / "models")
+        mark_setup("bootstrap")
         import folder_paths
         for kind, aliases in (("diffusion_models", ("unet",)), ("text_encoders", ("clip",))):
             for alias in aliases:
                 folder_paths.add_model_folder_path(kind, str(MODELS / "models" / alias))
+        mark_setup("model_paths")
+        snapref_cache_hit = None
         if hashes:
             from gpu_runtime import load_snapref
             key = digest(hashes)
-            if key not in _SNAPREF:
+            snapref_cache_hit = key in _SNAPREF
+            if not snapref_cache_hit:
                 source = _snapref_source(hashes)
                 target = Path(tempfile.mkdtemp(prefix="mb-snapref-"))
                 for name, data in source.items():
                     (target / name).write_bytes(data)
+                mark_setup("snapref_source")
                 _SNAPREF[key] = load_snapref(target, hashes)
+                mark_setup("snapref_import")
             snap_class = _SNAPREF[key]
+        mark_setup("snapref_lookup")
         def read_asset(aid):
             folder = ROOT / "_assets/v1" / aid[:2] / aid
             return json.loads((folder / "manifest.json").read_bytes()), (folder / "data").read_bytes()
@@ -335,9 +357,13 @@ def _run(request):
         last_step_report = None
         last_sample = {}
         first_sample = None
+        first_operator = True
 
         def progress(stage):
-            nonlocal sampling_elapsed
+            nonlocal sampling_elapsed, first_operator
+            if first_operator:
+                mark_setup("generate_preflight")
+                first_operator = False
             if stage == "sampling":
                 sampling_elapsed = time.monotonic() - entry_mono
             if publisher:
@@ -360,10 +386,13 @@ def _run(request):
                                            progress=progress, sampling_progress=sampling_progress)
         import torch
         result = dict(job_id=jid, request_digest=dg, manifest=manifest,
-                      timings_s=timings, gpu=torch.cuda.get_device_name(), comfyui_tag=TAG,
+                      timings_s=timings, setup_timings_s=setup_timings,
+                      cold_runtime=cold_runtime, snapref_cache_hit=snapref_cache_hit,
+                      gpu=torch.cuda.get_device_name(), comfyui_tag=TAG,
                       worker_entered_at=entry_epoch, sampling_start_s=sampling_elapsed,
                       worker_s=time.monotonic() - entry_mono)
         persistence_started = True
+        persist_started_at = time.monotonic()
         progress("persisting")
         folder = _result_path(jid)
         folder.mkdir(parents=True, exist_ok=True)
@@ -371,7 +400,9 @@ def _run(request):
             f.write(blob)
         with (folder / "result.json").open("x") as f:
             json.dump(result, f, separators=(",", ":"), allow_nan=False)
+        commit_started_at = time.monotonic()
         transfer.commit()
+        commit_elapsed = time.monotonic() - commit_started_at
     except BaseException:
         # The commit result can be ambiguous. A durable result is recovered by status;
         # do not publish a false failure after starting persistence.
@@ -389,6 +420,10 @@ def _run(request):
     print("[modal_bridge] integrated worker trace:", json.dumps({
         "job_id": jid, "gpu": result["gpu"], "elapsed_s": time.monotonic() - entry_mono,
         "sampling_start_s": sampling_elapsed, "output_payload_bytes": len(blob),
+        "setup_timings_s": setup_timings, "cold_runtime": cold_runtime,
+        "snapref_cache_hit": snapref_cache_hit,
+        "persist_write_s": commit_started_at - persist_started_at,
+        "commit_s": commit_elapsed,
         "images": manifest["asset"]["shape"][0]}, separators=(",", ":")), flush=True)
     return {"completed": True, "job_id": jid}
 

@@ -7,6 +7,7 @@ const SETTING = "ModalBridge.showStepProgress";
 let current = null;
 let display = null;
 let enabled = true;
+let observer = null;
 const stageNames = {
     preparing: "Preparing assets/models",
     submitting: "Submitting",
@@ -50,29 +51,58 @@ function label(detail) {
     return `GPU ${detail.step}/${detail.total}${rate}${eta}`;
 }
 
+// ComfyUI frontend 1.61.x has no public extension slot in the inline
+// Queue summary. Append our own element in its normal layout, not a fixed
+// overlay, and never change the native percentages or controls.
+function queueSummary() {
+    for (const summary of document.querySelectorAll('[role="status"][aria-live="polite"][aria-atomic="true"]')) {
+        // The native Queue summary has two groups: total progress and a
+        // titled current-node label with its tabular percentage.
+        if (summary.querySelector(':scope > div > span[title]') &&
+            summary.querySelectorAll(':scope > div > span.tabular-nums').length === 2) {
+            return summary;
+        }
+    }
+    return null;
+}
 function showStatus() {
     if (!enabled || !current) {
-        if (display) display.hidden = true;
+        observer?.disconnect();
+        observer = null;
+        display?.remove();
+        display = null;
+        return;
+    }
+    if (!observer) {
+        observer = new MutationObserver(() => {
+            if (!display?.isConnected) showStatus();
+        });
+        observer.observe(document.body, { childList: true, subtree: true });
+    }
+    const summary = queueSummary();
+    if (!summary) {
+        // No native inline summary (focus mode, different layout, etc.).
+        // Leave the node readout active rather than covering other UI.
+        display?.remove();
         return;
     }
     if (!display) {
-        display = document.createElement("div");
+        display = document.createElement("span");
         display.id = "modal-bridge-step-progress";
-        display.setAttribute("role", "status");
-        display.setAttribute("aria-live", "off");
         Object.assign(display.style, {
-            position: "fixed", top: "60px", left: "50%",
-            transform: "translateX(-50%)", zIndex: "100",
-            padding: "6px 12px", borderRadius: "6px",
-            background: "var(--comfy-menu-bg, #222)", color: "var(--fg-color, #eee)",
-            border: "1px solid var(--border-color, #555)",
-            fontSize: "13px", fontVariantNumeric: "tabular-nums",
-            whiteSpace: "nowrap", pointerEvents: "none",
+            marginInlineStart: "10px", color: "var(--fg-color, #eee)",
+            fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap",
+            flexShrink: "0",
         });
-        document.body.appendChild(display);
     }
-    display.textContent = label(current);
-    display.hidden = false;
+    const stage = current.stage || current.state;
+    const validSteps = Number.isInteger(current.step) && Number.isInteger(current.total)
+        && current.total > 0 && current.step >= 0 && current.step <= current.total;
+    const text = stage === "sampling" && validSteps ? `GPU ${current.step}/${current.total}`
+        : stage === "sampling" ? "GPU step pending" : label(current);
+    if (display.textContent !== text) display.textContent = text;
+    display.title = label(current);
+    if (display.parentNode !== summary) summary.appendChild(display);
 }
 
 function clearStatus(event) {
@@ -91,7 +121,7 @@ app.registerExtension({
         category: ["Modal Bridge", "General", "Show GPU step progress"],
         type: "boolean",
         defaultValue: true,
-        tooltip: "Show actual remote GPU steps above the canvas while Modal Generate is running.",
+        tooltip: "Append remote GPU steps to the upper-right Queue progress summary.",
         onChange(value) {
             enabled = value !== false;
             showStatus();

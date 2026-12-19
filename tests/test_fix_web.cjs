@@ -65,19 +65,37 @@ test("Integrated toolbar keeps Setup and recovery without waking legacy health o
   assert.deepEqual(legacyCalls, []);
 });
 
-test("Integrated Step status shows real steps outside the node and clears on completion", () => {
-  let extension;
+test("Integrated Step status appends only to native Queue summary and follows its lifecycle", () => {
+  let extension, observe;
   const listeners = new Map();
   const body = domEl("body");
+  const makeSummary = () => ({
+    children: [],
+    querySelector: () => ({}),
+    querySelectorAll: () => [{}, {}],
+    appendChild(el) { el.remove(); this.children.push(el); el.parentNode = this; el.isConnected = true; },
+  });
+  let summary = null;
   const expected = { prompt_id: "prompt-a", node: "9" };
   const sandbox = {
     app: {
       registerExtension: (value) => { extension = value; },
-      graph: { getNodeById: () => null }, // Canvas/node need not be visible.
+      graph: { getNodeById: () => null },
       extensionManager: { setting: { get: () => true } },
     },
     api: { addEventListener: (name, fn) => listeners.set(name, fn) },
-    document: { body, createElement: () => ({ ...domEl(), setAttribute() {} }) },
+    MutationObserver: class { constructor(callback) { observe = callback; } observe() {} disconnect() {} },
+    document: {
+      body, querySelectorAll: () => summary ? [summary] : [],
+      createElement: () => ({
+        ...domEl(), isConnected: false,
+        remove() {
+          if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(x => x !== this);
+          this.parentNode = null;
+          this.isConnected = false;
+        }
+      }),
+    },
   };
   const progressSource = fs.readFileSync(path.join(__dirname, "../web/integrated_progress.js"), "utf8");
   vm.runInNewContext(progressSource.replace(/^import .*;$/gm, ""), sandbox);
@@ -86,21 +104,26 @@ test("Integrated Step status shows real steps outside the node and clears on com
     detail: { ...expected, state: "running", ...detail },
   });
   update({ stage: "sampling" });
-  const status = body.children[0];
-  assert.equal(status.textContent, "GPU sampling · waiting for steps");
+  assert.equal(body.children.length, 0); // Never creates a floating overlay.
+  summary = makeSummary();
+  observe();
+  let status = summary.children[0];
+  assert.equal(status.textContent, "GPU step pending");
   update({ stage: "sampling", step: 12, total: 30, seconds_per_step: 1.5, eta_s: 27 });
-  assert.equal(status.textContent, "GPU 12/30 · 1.5s/it · ETA 27s");
-  assert.equal(status.hidden, false);
+  assert.equal(status.textContent, "GPU 12/30");
+  assert.equal(status.title, "GPU 12/30 · 1.5s/it · ETA 27s");
+  assert.equal(status.isConnected, true);
   extension.settings[0].onChange(false);
-  assert.equal(status.hidden, true);
+  assert.equal(summary.children.length, 0);
   extension.settings[0].onChange(true);
-  assert.equal(status.hidden, false);
+  status = summary.children[0];
+  assert.equal(status.isConnected, true);
   update({ stage: "decode", step: 30, total: 30 });
   assert.equal(status.textContent, "Decoding · GPU 30/30");
   listeners.get("execution_success")({ detail: { prompt_id: "unrelated" } });
-  assert.equal(status.hidden, false);
+  assert.equal(status.isConnected, true);
   listeners.get("execution_success")({ detail: expected });
-  assert.equal(status.hidden, true);
+  assert.equal(summary.children.length, 0);
 });
 
 // 假 DOM:够 newProgress / 部署面板用。querySelector 按选择器缓存同一个假元素。

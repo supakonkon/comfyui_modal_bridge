@@ -19,6 +19,30 @@ _PREP_LOCK = threading.Lock()
 _TERMINAL = {"failed", "cancelled"}
 
 
+# Native Queue progress covers the entire node, not just KSampler.
+# The phase milestones are indicative; the GPU step readout is exact.
+def queue_progress(previous, stage, detail=None):
+    if stage in ("failed", "cancelled"):
+        return previous
+    value = {"preparing": 5, "submitting": 10, "prepared": 10, "queued": 10,
+             "running": 15, "completed": 95, "fetching": 98,
+             "received": 100}.get(stage, previous)
+    if stage == "running" and isinstance(detail, dict):
+        phase = detail.get("stage")
+        if phase in ("bootstrap", "unet", "clip", "vae", "snapref", "conditioning", "init_encode"):
+            value = 20
+        elif isinstance(phase, str) and phase.startswith("lora_"):
+            value = 20
+        elif phase == "sampling":
+            value = 25
+            step, total = detail.get("step"), detail.get("total")
+            if type(step) is int and type(total) is int and total > 0 and 0 <= step <= total:
+                value += 65 * step // total
+        elif phase in ("decode", "result_encode", "persisting"):
+            value = 90
+    return max(previous, value)
+
+
 def _code_id():
     return digest({name: hashlib.sha256((HERE / "modal_app" / (name + ".py")).read_bytes()).hexdigest()
                    for name in SOURCES})

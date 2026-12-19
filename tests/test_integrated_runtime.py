@@ -498,6 +498,29 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(settings["result_shape"], [1, 8, 8, 3])
         self.assertEqual(settings["execution"], execution)
 
+    def test_native_queue_progress_survives_missing_or_late_sampler_telemetry(self):
+        progress = self.client.queue_progress
+        value = progress(0, "preparing")
+        self.assertGreater(value, 0)
+        for stage in ("submitting", "queued", "running"):
+            next_value = progress(value, stage)
+            self.assertGreaterEqual(next_value, value)
+            self.assertLess(next_value, 100)
+            value = next_value
+        self.assertGreater(value, 0)
+        self.assertEqual(progress(progress(value, "fetching"), "received"), 100)
+        first = progress(value, "running", {"stage": "sampling", "step": 1, "total": 30})
+        middle = progress(first, "running", {"stage": "sampling", "step": 15, "total": 30})
+        self.assertGreater(middle, first)
+        self.assertEqual(progress(middle, "running", {"stage": "sampling", "step": 2, "total": 30}), middle)
+        self.assertEqual(progress(middle, "running", {"stage": "sampling", "step": -1, "total": 30}), middle)
+        self.assertEqual(progress(middle, "failed"), middle)
+        sampled = progress(middle, "running", {"stage": "sampling", "step": 30, "total": 30})
+        self.assertGreater(sampled, middle)
+        self.assertLess(sampled, 100)
+        self.assertLess(progress(sampled, "fetching"), 100)
+        self.assertEqual(progress(progress(sampled, "fetching"), "received"), 100)
+
     def test_same_running_state_forwards_actual_steps_without_extra_status_calls(self):
         test = self
         snapshots = iter([

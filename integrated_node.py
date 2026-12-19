@@ -10,7 +10,7 @@ import comfy.utils
 from comfy_execution.utils import get_executing_context
 
 from .modal_app.generation_contract import SOCKETS, VERSION
-from .integrated_client import Client, encode_inputs, snapref_hashes
+from .integrated_client import Client, encode_inputs, snapref_hashes, queue_progress
 
 
 def _one(value, name):
@@ -173,6 +173,36 @@ class ModalGenerate:
             raise RuntimeError("Modal Generate requires the standard ComfyUI Queue")
         node_id = str(_one(unique_id, "unique_id"))
         job_id = hashlib.sha256((str(ctx.prompt_id) + ":" + node_id).encode()).hexdigest()
+        # Native percentage represents whole-node phase progress; the separate
+        # GPU step label receives only actual remote sampler counts.
+        bar = comfy.utils.ProgressBar(100, node_id=node_id)
+        last_value = 0
+        progress_ui_error = False
+
+        def progress(stage, detail=None):
+            nonlocal last_value, progress_ui_error
+            value = queue_progress(last_value, stage, detail)
+            if value != last_value:
+                bar.update_absolute(value, 100)
+                last_value = value
+            try:
+                from comfy_execution.progress import get_progress_state
+                from server import PromptServer
+                client_id = get_progress_state().client_id
+                if client_id is not None:
+                    PromptServer.instance.send_sync(
+                        "modal_bridge.integrated_progress",
+                        dict(detail or {}, state=stage, node=node_id,
+                             prompt_id=str(ctx.prompt_id)), sid=client_id)
+            except Exception as exc:
+                # Telemetry must not fail an otherwise valid generation, but
+                # a broken UI channel must be visible in the NAS log.
+                if not progress_ui_error:
+                    progress_ui_error = True
+                    print("[modal_bridge] integrated progress UI:",
+                          type(exc).__name__, str(exc), flush=True)
+        progress("preparing")
+
         def val(name):
             return _one(kwargs[name], name)
         snap_on, init_on = val("snapref_enabled"), val("init_enabled")
@@ -203,36 +233,6 @@ class ModalGenerate:
                        sampling={k: val(k) for k in ("seed", "steps", "cfg", "sampler", "scheduler",
                                                      "denoise", "width", "height", "batch_size")},
                        assets=assets)
-        # Native ComfyUI progress is the real sampler numerator/denominator only.
-        # Preparation and result transfer have no honest step count.
-        bar = comfy.utils.ProgressBar(val("steps"), node_id=node_id)
-        last_sample = None
-        progress_ui_error = False
-
-        def progress(stage, detail=None):
-            nonlocal last_sample, progress_ui_error
-            if detail and detail.get("stage") in ("sampling", "decode", "result_encode", "persisting"):
-                step, total = detail.get("step"), detail.get("total")
-                if (type(step) is int and type(total) is int and 0 <= step <= total
-                        and total > 0 and (step, total) != last_sample):
-                    bar.update_absolute(step, total)
-                    last_sample = (step, total)
-            try:
-                from comfy_execution.progress import get_progress_state
-                from server import PromptServer
-                client_id = get_progress_state().client_id
-                if client_id is not None:
-                    PromptServer.instance.send_sync(
-                        "modal_bridge.integrated_progress",
-                        dict(detail or {}, state=stage, node=node_id,
-                             prompt_id=str(ctx.prompt_id)), sid=client_id)
-            except Exception as exc:
-                # Telemetry must not fail an otherwise valid generation, but
-                # a broken UI channel must be visible in the NAS log.
-                if not progress_ui_error:
-                    progress_ui_error = True
-                    print("[modal_bridge] integrated progress UI:",
-                          type(exc).__name__, str(exc), flush=True)
         import nodes
         browser = nodes.NODE_CLASS_MAPPINGS.get("DanbooruBrowser")
         history = []

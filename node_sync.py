@@ -464,7 +464,7 @@ def cnr_baseline(cnr_id: str, version: str) -> dict | None:
             hashes = _download_cnr_py_hashes(cnr_id, version)
         except Exception as e:
             _CNR_BASELINE_FAILED[key] = time.monotonic()
-            print(f"[modal_bridge] 取不到 Registry 原包 {key},按本机改过处理: {type(e).__name__}: {e}")
+            print(f"[modal_bridge] Registry package {key} unavailable; treating local copy as modified: {type(e).__name__}: {e}")
             return None
         _CNR_BASELINE_FAILED.pop(key, None)
         _CNR_BASELINE_MEM[key] = hashes
@@ -940,7 +940,7 @@ def write_baked_nodes(nodes: list[dict]) -> None:
         # 也不能进镜像。丢弃要出声,静默跳过等于让节点"莫名其妙没装上"。
         name = (n.get("name") or "").strip()
         if not (n.get("url") or "").strip() or not name:
-            print(f"[modal_bridge] ⚠ 跳过无效 baked 条目(url/name 为空): {n!r}")
+            print(f"[modal_bridge] ⚠ Skipping invalid baked entry (empty URL/name): {n!r}")
             continue
         # CNR 条目规整成 {url: 版本 API 地址, cnr_id, version}:routes / 云端 manifest 只回传
         # name/url/commit,字段在这里由 url 重新补齐(见 cnr_ref 上方说明)
@@ -951,7 +951,7 @@ def write_baked_nodes(nodes: list[dict]) -> None:
             e["url"] = _normalize_git_url(e["url"])
             problem = clone_url_problem(e["url"])
             if problem:
-                print(f"[modal_bridge] ⚠ 跳过 baked 条目 {name}:{problem}")
+                print(f"[modal_bridge] ⚠ Skipping baked entry {name}:{problem}")
                 continue
         lines.append("    {")
         for k in ("name", "url", "commit", "cnr_id", "version"):
@@ -1668,7 +1668,7 @@ _SECRET_UPSERT_BOOT = ("import sys;sys.path.insert(0,sys.argv[1]);import node_sy
 def _secret_upsert_main(argv: list[str], modal_mod=None) -> int:
     """secret_upsert_cmd 的执行体:argv = [<secret 名>, KEY=VALUE…, --clear=KEY…]。"""
     if not argv:
-        print("用法: python node_sync.py secret-upsert <secret 名> KEY=VALUE... [--clear=KEY ...]")
+        print("Usage: python node_sync.py secret-upsert <secret name> KEY=VALUE... [--clear=KEY ...]")
         return 2
     name, sets, clears = argv[0], {}, []
     for a in argv[1:]:
@@ -1677,33 +1677,33 @@ def _secret_upsert_main(argv: list[str], modal_mod=None) -> int:
             continue
         k, sep, v = a.partition("=")
         if not sep or not k:
-            print(f"✗ 参数不是 KEY=VALUE: {k[:40]}")
+            print(f"✗ Argument is not KEY=VALUE: {k[:40]}")
             return 2
         sets[k] = v
     if modal_mod is None:
         import modal as modal_mod
     if not hasattr(modal_mod.Secret, "update"):
-        print("⚠ 本机 modal SDK 早于 1.3.5,没有 Secret.update —— 退回整份重建(--force):"
-              "这次没给的键会被清掉。升级 SDK(pip install -U modal)后恢复合并更新。", flush=True)
+        print("⚠ Local Modal SDK predates 1.3.5 and lacks Secret.update; replacing the entire secret (--force):"
+              "Omitted keys will be removed. Upgrade the SDK (pip install -U modal) to restore merge updates.", flush=True)
         return subprocess.call([sys.executable, "-m", "modal", "secret", "create", "--force", name,
                                 *([f"{k}={v}" for k, v in sets.items()] or ["EMPTY=1"])])
     upd = {**{k: "" for k in clears}, **sets}
     if not upd:
-        print(f"[modal_bridge] Secret {name}:没有要改的键")
+        print(f"[modal_bridge] Secret {name}: no keys to update")
         return 0
     try:
         try:
             modal_mod.Secret.from_name(name).update(upd)
-            how = "合并更新"
+            how = "merged"
         except modal_mod.exception.NotFoundError:
             modal_mod.Secret.objects.create(name, dict(sets) or {"EMPTY": "1"})
-            how = "新建"
+            how = "created"
     except Exception as e:
         # 只报类型和消息:Modal 的报错不含 Secret 的值,但别把 upd 打出来
-        print(f"✗ 写 Modal Secret {name} 失败:{type(e).__name__}: {e}")
+        print(f"✗ Failed to write Modal Secret {name}:{type(e).__name__}: {e}")
         return 1
-    print(f"✓ Secret {name} 已{how}:写入 {', '.join(sorted(sets)) or '无'}"
-          + (f";清空 {', '.join(sorted(clears))}" if clears else "") + "(其余键保持不变)")
+    print(f"✓ Secret {name} {how}: set {', '.join(sorted(sets)) or 'none'}"
+          + (f"; cleared {', '.join(sorted(clears))}" if clears else "") + " (other keys unchanged)")
     return 0
 
 

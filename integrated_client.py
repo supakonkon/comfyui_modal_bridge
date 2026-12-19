@@ -223,7 +223,7 @@ class Client:
         blob = b"".join(self.volume.read_file("/_integrated_outputs/" + jid + "/data"))
         execution = {k: meta[k] for k in ("gpu", "comfyui_tag", "timings_s", "worker_entered_at",
                                           "sampling_start_s", "worker_s", "setup_timings_s",
-                                          "cold_runtime", "snapref_cache_hit") if k in meta}
+                                          "cold_runtime", "snapref_cache_hit", "worker_progress") if k in meta}
         execution["result_shape"] = meta["manifest"]["asset"]["shape"]
         result = self.cache.save_result(jid, dg, meta["manifest"], blob, metadata=execution)
         try:
@@ -335,12 +335,15 @@ class Client:
             last_state = None
             last_progress = None
             progress_updates = 0
+            status_polls = status_errors = 0
             last_sampling_progress = None
             while deadline is None or time.monotonic() < deadline:
                 throw_exception_if_processing_interrupted()
+                status_polls += 1
                 try:
                     job = self.call("status", identity)
                 except Exception:
+                    status_errors += 1
                     if time.monotonic() - last_contact >= timeout:
                         break
                     time.sleep(1.5)
@@ -399,7 +402,10 @@ class Client:
                                  worker_cold_runtime=meta.get("cold_runtime"),
                                  worker_snapref_cache_hit=meta.get("snapref_cache_hit"),
                                  progress_updates=progress_updates,
+                                 status_polls=status_polls, status_errors=status_errors,
+                                 last_remote_progress=last_progress,
                                  last_sampling_progress=last_sampling_progress,
+                                 worker_progress=meta.get("worker_progress"),
                                  images=int(result.shape[0]))
                     print("[modal_bridge] integrated job trace:",
                           json.dumps(trace, separators=(",", ":")), flush=True)

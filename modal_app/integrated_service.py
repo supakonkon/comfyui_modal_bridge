@@ -310,10 +310,10 @@ def _run(request):
         from gpu_runtime import ProgressPublisher
         try:
             key = _progress_key(jid, dg, cid)
-            publisher = ProgressPublisher(lambda update: progress_store.put(key, update))
+            publisher = ProgressPublisher(lambda update: progress_store.put.aio(key, update))
             publisher.publish({"stage": "bootstrap"})
-        except Exception:
-            pass
+        except Exception as exc:
+            print("[modal_bridge] progress initialization failed:", type(exc).__name__, flush=True)
         if request["runtime_version"] != RUNTIME_ID:
             raise RuntimeError("Runtime changed")
         mark_setup("progress_init")
@@ -356,6 +356,7 @@ def _run(request):
         sampling_elapsed = None
         last_step_report = None
         last_sample = {}
+        sample_callbacks = 0
         first_sample = None
         first_operator = True
 
@@ -370,7 +371,8 @@ def _run(request):
                 publisher.publish(dict(last_sample, stage=stage))
 
         def sampling_progress(step, total):
-            nonlocal last_step_report, last_sample, first_sample
+            nonlocal last_step_report, last_sample, first_sample, sample_callbacks
+            sample_callbacks += 1
             now = time.monotonic()
             if first_sample is None:
                 first_sample = (step, now)
@@ -378,7 +380,7 @@ def _run(request):
             if step > first_sample[0]:
                 per_step = (now - first_sample[1]) / (step - first_sample[0])
                 last_sample.update(seconds_per_step=per_step, eta_s=per_step * (total - step))
-            if publisher and (last_step_report is None or step >= total or now - last_step_report >= 1.0):
+            if publisher and (last_step_report is None or step >= total or now - last_step_report >= 2.0):
                 publisher.publish(dict(last_sample, stage="sampling"))
                 last_step_report = now
 
@@ -394,6 +396,8 @@ def _run(request):
         persistence_started = True
         persist_started_at = time.monotonic()
         progress("persisting")
+        result["worker_progress"] = dict(callbacks=sample_callbacks, last_sample=last_sample,
+                                         **(publisher.stats() if publisher else {}))
         folder = _result_path(jid)
         folder.mkdir(parents=True, exist_ok=True)
         with (folder / "data").open("xb") as f:
@@ -412,9 +416,6 @@ def _run(request):
         except Exception:
             pass
         raise
-    finally:
-        if publisher:
-            publisher.close()
     # No blocking CPU verification/receipt RPC while holding a GPU.
     # NAS status recovers the committed artifact and advances the journal.
     print("[modal_bridge] integrated worker trace:", json.dumps({
@@ -422,6 +423,7 @@ def _run(request):
         "sampling_start_s": sampling_elapsed, "output_payload_bytes": len(blob),
         "setup_timings_s": setup_timings, "cold_runtime": cold_runtime,
         "snapref_cache_hit": snapref_cache_hit,
+        "progress": result["worker_progress"],
         "persist_write_s": commit_started_at - persist_started_at,
         "commit_s": commit_elapsed,
         "images": manifest["asset"]["shape"][0]}, separators=(",", ":")), flush=True)

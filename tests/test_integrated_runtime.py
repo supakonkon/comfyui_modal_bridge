@@ -1,7 +1,7 @@
 """CPU-only integration checks, no Modal calls or real model execution."""
 import copy
 import json
-import threading
+import asyncio
 from pathlib import Path
 import sys
 import tempfile
@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "modal_app"))
 from generation_contract import request_digest, validate, runtime_identity  # noqa: E402
 from tensor_codec import encode, decode  # noqa: E402
 from integrated_control import Coordinator, Busy, LOCK  # noqa: E402
-from gpu_runtime import ProgressPublisher, sample_with_progress  # noqa: E402
+from gpu_runtime import ProgressPublisher, sample_latent  # noqa: E402
 
 
 class Volume:
@@ -52,53 +52,52 @@ def request(asset=None):
 
 
 class IntegratedTest(unittest.TestCase):
-    def test_sampling_observer_preserves_real_callback_and_restores_hook(self):
+    def test_native_sampling_calls_actual_callback_and_preserves_latent_contract(self):
         comfy = types.ModuleType("comfy")
         comfy.__path__ = []
         utils = comfy.utils = types.ModuleType("comfy.utils")
-        old_events, observed = [], []
-        def previous(value, total, preview, **kw):
-            old_events.append((value, total, preview, kw))
-        utils.PROGRESS_BAR_HOOK = previous
-        utils.set_progress_bar_global_hook = lambda hook: setattr(utils, "PROGRESS_BAR_HOOK", hook)
-        with patch.dict(sys.modules, {"comfy": comfy, "comfy.utils": utils}):
-            def sample():
-                utils.PROGRESS_BAR_HOOK(1, 7, None, node_id=None)
-                utils.PROGRESS_BAR_HOOK(7, 7, b"preview", node_id=None)
-                return "unchanged latent"
-            self.assertEqual(sample_with_progress(sample, lambda v, t: observed.append((v, t))),
-                             "unchanged latent")
-            self.assertEqual(observed, [(1, 7), (7, 7)])
-            self.assertEqual(old_events[-1], (7, 7, b"preview", {"node_id": None}))
-            self.assertIs(utils.PROGRESS_BAR_HOOK, previous)
-            def failing_sample():
-                raise RuntimeError("sampling failed")
-            with self.assertRaisesRegex(RuntimeError, "sampling failed"):
-                sample_with_progress(failing_sample, lambda v, t: None)
-            self.assertIs(utils.PROGRESS_BAR_HOOK, previous)
+        sample = comfy.sample = types.ModuleType("comfy.sample")
+        utils.PROGRESS_BAR_ENABLED = True
+        observed, noise_args, sample_args = [], [], []
+        sample.fix_empty_latent_channels = lambda m, x, spatial, temporal: x
+        def noise(image, seed, batch):
+            noise_args.append((image, seed, batch))
+            return "noise"
+        sample.prepare_noise = noise
+        def sampling(*args, **kwargs):
+            sample_args.append((args, kwargs))
+            kwargs["callback"](0, None, None, 7)
+            kwargs["callback"](6, None, None, 7)
+            return "result"
+        sample.sample = sampling
+        latent = {"samples": "input", "batch_index": [0], "noise_mask": "mask",
+                  "downscale_ratio_spacial": 8, "other": 42}
+        with patch.dict(sys.modules, {"comfy": comfy, "comfy.utils": utils,
+                                      "comfy.sample": sample}):
+            result = sample_latent("model", request()["sampling"], "positive", "negative",
+                                   latent, lambda step, total: observed.append((step, total)))
+        self.assertEqual(observed, [(1, 7), (7, 7)])
+        self.assertEqual(noise_args, [("input", 42, [0])])
+        self.assertEqual(sample_args[0][1]["noise_mask"], "mask")
+        self.assertEqual(sample_args[0][1]["seed"], 42)
+        self.assertEqual(result, {"samples": "result", "batch_index": [0],
+                                  "noise_mask": "mask", "other": 42})
+        self.assertEqual(latent["samples"], "input")
 
-    def test_slow_or_failed_telemetry_does_not_block_sampling(self):
-        entered, release, latest = threading.Event(), threading.Event(), threading.Event()
+    def test_telemetry_deadline_failure_and_backoff_keep_generation_independent(self):
         writes = []
-        def write(update):
+        async def write(update):
             writes.append(update)
-            if update["step"] == 1:
-                entered.set()
-                release.wait(5)
-                raise RuntimeError("telemetry unavailable")
-            latest.set()
-        publisher = ProgressPublisher(write)
-        try:
-            publisher.publish({"step": 1})
-            self.assertTrue(entered.wait(5))
-            publisher.publish({"step": 2})
-            publisher.publish({"step": 3})
-            release.set()
-            self.assertTrue(latest.wait(5))
-            self.assertEqual(writes, [{"step": 1}, {"step": 3}])
-        finally:
-            release.set()
-            publisher.close()
+            if update["step"] == 2:
+                await asyncio.sleep(60)
+        publisher = ProgressPublisher(write, timeout=0.01)
+        publisher.publish({"step": 1})
+        publisher.publish({"step": 2})
+        publisher.publish({"step": 3})
+        self.assertEqual(writes, [{"step": 1}, {"step": 2}])
+        self.assertEqual(publisher.stats()["writes_ok"], 1)
+        self.assertEqual(publisher.stats()["writes_failed"], 1)
+        self.assertEqual(publisher.stats()["writes_skipped"], 1)
 
     def test_codec(self):
         x = np.random.default_rng(1).random((1, 32, 32, 3), dtype=np.float32)

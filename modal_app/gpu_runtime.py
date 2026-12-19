@@ -8,7 +8,7 @@ import importlib.util
 import os
 from pathlib import Path
 import sys
-import threading
+import asyncio
 import time
 try:
     from .generation_contract import validate, required_models, SOCKETS
@@ -84,61 +84,69 @@ def load_snapref(path, hashes):
 
 
 class ProgressPublisher:
-    """Coalesce telemetry off the GPU execution path; never wait for network I/O."""
-    def __init__(self, write):
+    """Publish from the worker's execution context with a bounded RPC wait.
+
+    The pure worker is synchronous. Avoid a detached thread using Modal SDK
+    during container bootstrap; keep the sampled computation independent of
+    a failed telemetry service with a deadline and a short retry backoff.
+    """
+    def __init__(self, write, timeout=0.75):
         self._write = write
-        self._condition = threading.Condition()
-        self._pending = None
-        self._closed = False
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
+        self._timeout = timeout
+        self._retry_after = 0.0
+        self.ok = self.failed = self.skipped = 0
+        self.write_s = 0.0
+
+    async def _write_once(self, update):
+        await asyncio.wait_for(self._write(update), timeout=self._timeout)
 
     def publish(self, update):
-        with self._condition:
-            if not self._closed:
-                self._pending = dict(update)
-                self._condition.notify()
-
-    def close(self):
-        with self._condition:
-            self._closed = True
-            self._pending = None
-            self._condition.notify()
-
-    def _run(self):
-        while True:
-            with self._condition:
-                self._condition.wait_for(lambda: self._pending is not None or self._closed)
-                if self._closed:
-                    return
-                update, self._pending = self._pending, None
-            try:
-                self._write(update)
-            except Exception:
-                # Best-effort only; the durable job/result state is authoritative.
-                pass
-
-
-def sample_with_progress(sample, report):
-    """Use ComfyUI's real KSampler callback, without changing sampling or previews."""
-    if report is None:
-        return sample()
-    import comfy.utils
-    previous = comfy.utils.PROGRESS_BAR_HOOK
-
-    def hook(value, total, preview, **kwargs):
-        if previous is not None:
-            previous(value, total, preview, **kwargs)
+        if time.monotonic() < self._retry_after:
+            self.skipped += 1
+            return
+        start = time.monotonic()
         try:
-            report(value, total)
-        except Exception:
-            pass
+            asyncio.run(self._write_once(dict(update)))
+            self.ok += 1
+        except Exception as exc:
+            self.failed += 1
+            self._retry_after = time.monotonic() + 10.0
+            if self.failed == 1:
+                print("[modal_bridge] progress publish failed:", type(exc).__name__, flush=True)
+        finally:
+            self.write_s += time.monotonic() - start
 
-    comfy.utils.set_progress_bar_global_hook(hook)
-    try:
-        return sample()
-    finally:
-        comfy.utils.set_progress_bar_global_hook(previous)
+    def stats(self):
+        return dict(writes_ok=self.ok, writes_failed=self.failed, writes_skipped=self.skipped,
+                    write_s=self.write_s)
+
+
+def sample_latent(model, sampling, positive, negative, latent, report=None):
+    """Match the native KSampler path with an explicit actual-step callback.
+
+    Pure runtime has no preview/server requirement. Avoid observing a global
+    ProgressBar hook (which is an indirect, throttled presentation signal).
+    """
+    import comfy.sample
+    import comfy.utils
+    s = sampling
+    image = comfy.sample.fix_empty_latent_channels(
+        model, latent["samples"], latent.get("downscale_ratio_spacial", None),
+        latent.get("downscale_ratio_temporal", None))
+    noise = comfy.sample.prepare_noise(image, s["seed"], latent.get("batch_index"))
+    def callback(step, x0, x, total_steps):
+        if report is not None:
+            report(step + 1, total_steps)
+    samples = comfy.sample.sample(
+        model, noise, s["steps"], s["cfg"], s["sampler"], s["scheduler"],
+        positive, negative, image, denoise=s["denoise"], disable_noise=False,
+        start_step=None, last_step=None, force_full_denoise=False,
+        noise_mask=latent.get("noise_mask"), callback=callback,
+        disable_pbar=not comfy.utils.PROGRESS_BAR_ENABLED, seed=s["seed"])
+    out = latent.copy()
+    out.pop("downscale_ratio_spacial", None)
+    out["samples"] = samples
+    return out
 
 
 def generate(nodes, request, read_asset, snapref_class=None, progress=None,
@@ -201,10 +209,8 @@ def generate(nodes, request, read_asset, snapref_class=None, progress=None,
                 latent = nodes.SetLatentNoiseMask().set_mask(latent, mask)[0]
         else:
             latent = nodes.EmptyLatentImage().generate(s["width"], s["height"], s["batch_size"])[0]
-        latent = stage("sampling", lambda: sample_with_progress(
-            lambda: nodes.KSampler().sample(
-                model, s["seed"], s["steps"], s["cfg"], s["sampler"], s["scheduler"],
-                pos, neg, latent, s["denoise"])[0], sampling_progress))
+        latent = stage("sampling", lambda: sample_latent(
+            model, s, pos, neg, latent, sampling_progress))
         image = stage("decode", lambda: nodes.VAEDecode().decode(vae, latent)[0].detach().cpu().contiguous())
         manifest, blob = stage("result_encode", lambda: encode(image.numpy(), "BHWC"))
     return manifest, blob, timings

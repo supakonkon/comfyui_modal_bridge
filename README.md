@@ -1,8 +1,8 @@
 # comfyui_modal_bridge
 
-[![CI](https://github.com/supakonkon/comfyui_modal_bridge/actions/workflows/ci.yml/badge.svg?branch=feature%2Fintegrated-modal-runtime)](https://github.com/supakonkon/comfyui_modal_bridge/actions/workflows/ci.yml?query=branch%3Afeature%2Fintegrated-modal-runtime)
+[![CI](https://github.com/supakonkon/comfyui_modal_bridge/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/supakonkon/comfyui_modal_bridge/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)
 
-> Integrated runtime branch: generate using **Modal Generate** and the standard ComfyUI **Queue** button. The legacy **RunModal** toolbar button is retired; **Modal Setup** and the legacy backend remain. See [Integrated runtime](./INTEGRATED_RUNTIME.md). The original RunModal documentation below describes the legacy path.
+> Integrated runtime: generate using **Modal Generate** and the standard ComfyUI **Queue** button. The legacy **RunModal** toolbar button is retired; **Modal Setup** and the legacy backend remain. See [Integrated runtime](./INTEGRATED_RUNTIME.md). The original RunModal documentation below describes the legacy path.
 
 > English | [中文](#chinese)
 

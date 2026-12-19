@@ -310,6 +310,8 @@ class Client:
             seen_accept = False
             last_state = None
             last_progress = None
+            progress_updates = 0
+            last_sampling_progress = None
             while deadline is None or time.monotonic() < deadline:
                 throw_exception_if_processing_interrupted()
                 try:
@@ -339,6 +341,11 @@ class Client:
                 if state == "running" and isinstance(detail, dict) and detail != last_progress:
                     report("running", detail)
                     last_progress = detail
+                    progress_updates += 1
+                    if detail.get("stage") in ("sampling", "decode", "result_encode", "persisting"):
+                        step, total = detail.get("step"), detail.get("total")
+                        if type(step) is int and type(total) is int and 0 <= step <= total and total > 0:
+                            last_sampling_progress = {"step": step, "total": total}
                 if (state in ("queued", "running", "completed", "received")
                         or job.get("call_id")) and not seen_accept:
                     if accepted:
@@ -367,6 +374,8 @@ class Client:
                                  worker_setup_s=meta.get("setup_timings_s"),
                                  worker_cold_runtime=meta.get("cold_runtime"),
                                  worker_snapref_cache_hit=meta.get("snapref_cache_hit"),
+                                 progress_updates=progress_updates,
+                                 last_sampling_progress=last_sampling_progress,
                                  images=int(result.shape[0]))
                     print("[modal_bridge] integrated job trace:",
                           json.dumps(trace, separators=(",", ":")), flush=True)

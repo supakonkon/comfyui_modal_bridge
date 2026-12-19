@@ -203,30 +203,36 @@ class ModalGenerate:
                        sampling={k: val(k) for k in ("seed", "steps", "cfg", "sampler", "scheduler",
                                                      "denoise", "width", "height", "batch_size")},
                        assets=assets)
-        bar = comfy.utils.ProgressBar(5)
-        stages = {"preparing": 1, "submitting": 2, "queued": 2, "running": 3,
-                  "completed": 4, "received": 4, "fetching": 4}
-        sample_seen = False
+        # Native ComfyUI progress is the real sampler numerator/denominator only.
+        # Preparation and result transfer have no honest step count.
+        bar = comfy.utils.ProgressBar(val("steps"), node_id=node_id)
+        last_sample = None
+        progress_ui_error = False
+
         def progress(stage, detail=None):
-            nonlocal sample_seen
-            if detail:
+            nonlocal last_sample, progress_ui_error
+            if detail and detail.get("stage") in ("sampling", "decode", "result_encode", "persisting"):
                 step, total = detail.get("step"), detail.get("total")
-                if type(step) is int and type(total) is int and 0 <= step <= total and total > 0:
-                    sample_seen = True
+                if (type(step) is int and type(total) is int and 0 <= step <= total
+                        and total > 0 and (step, total) != last_sample):
                     bar.update_absolute(step, total)
-            if not sample_seen and stage not in ("failed", "cancelled"):
-                bar.update_absolute(stages.get(stage, 1), 5)
-            # Native progress remains the primary indicator; this optional label
-            # distinguishes loading, sampling, decoding and result transfer.
+                    last_sample = (step, total)
             try:
+                from comfy_execution.progress import get_progress_state
                 from server import PromptServer
-                server = PromptServer.instance
-                if server.client_id is not None:
-                    server.send_sync("modal_bridge.integrated_progress",
-                                     dict(detail or {}, state=stage, node=node_id,
-                                          prompt_id=str(ctx.prompt_id)), sid=server.client_id)
-            except Exception:
-                pass
+                client_id = get_progress_state().client_id
+                if client_id is not None:
+                    PromptServer.instance.send_sync(
+                        "modal_bridge.integrated_progress",
+                        dict(detail or {}, state=stage, node=node_id,
+                             prompt_id=str(ctx.prompt_id)), sid=client_id)
+            except Exception as exc:
+                # Telemetry must not fail an otherwise valid generation, but
+                # a broken UI channel must be visible in the NAS log.
+                if not progress_ui_error:
+                    progress_ui_error = True
+                    print("[modal_bridge] integrated progress UI:",
+                          type(exc).__name__, str(exc), flush=True)
         import nodes
         browser = nodes.NODE_CLASS_MAPPINGS.get("DanbooruBrowser")
         history = []
@@ -253,7 +259,6 @@ class ModalGenerate:
             raise
         settings = client.cache.settings(job_id)
         progress("received")
-        bar.update_absolute(bar.total, bar.total)
         return (torch.from_numpy(result), settings)
 
 

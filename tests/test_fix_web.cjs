@@ -35,6 +35,36 @@ const tick = () => new Promise((r) => setImmediate(r));
 const ticks = async (n = 10) => { for (let i = 0; i < n; i++) await tick(); };
 function deferred() { let resolve; const p = new Promise((r) => { resolve = r; }); return { p, resolve }; }
 
+test("Integrated toolbar keeps Setup and recovery without waking legacy health on canvas load", async () => {
+  let extension;
+  let recovered = 0;
+  const legacyCalls = [];
+  const openDeployDialog = () => {};
+  const sandbox = {
+    app: {
+      registerExtension: (value) => { extension = value; },
+      ui: { settings: { setSettingValue() {} } },
+    },
+    SETTINGS: [], openDeployDialog, log() {}, notify() {},
+    fetchConfig: async () => ({}), isConfigured: () => true,
+    isModalOutage: async () => false,
+    doHealthCheck: () => legacyCalls.push("health"),
+    refreshRunReady: () => legacyCalls.push("version"),
+    recoverPendingJob: () => { recovered++; },
+    setInterval() {}, setTimeout() {}, window: { addEventListener() {} },
+    ACTIVE_JOB_HB_MS: 5000, _snapReady: false, _advReady: false,
+  };
+  const start = source.indexOf("const SETUP_TOOLTIP =");
+  assert(start >= 0);
+  vm.runInNewContext(source.slice(start), sandbox);
+  assert.deepEqual(Array.from(extension.actionBarButtons, (b) => b.label), ["Modal Setup"]);
+  assert.equal(extension.actionBarButtons[0].onClick, openDeployDialog);
+  await extension.setup();
+  await tick();
+  assert.equal(recovered, 1);
+  assert.deepEqual(legacyCalls, []);
+});
+
 // 假 DOM:够 newProgress / 部署面板用。querySelector 按选择器缓存同一个假元素。
 function domEl(tag = "div") {
   const el = {

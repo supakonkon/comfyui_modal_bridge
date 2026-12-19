@@ -2627,34 +2627,6 @@ async function doHealthCheck() {
   }
 }
 
-// RunModal 按钮随部署状态变色:就绪(云端可达 + 本地↔云端版本一致 + 显卡一致)= 白,
-// 否则 = 灰(默认外观,提示"没部署好 / 需重新部署")。状态由各处已有的 /version 顺带更新,
-// 不新增轮询;一个轻量定时器只按缓存状态重涂,防 ComfyUI 重渲染动作栏后样式丢失。
-let _runReady = false;
-function applyRunButtonStyle() {
-  const el = document.querySelector(
-    `button[aria-label="${BUTTON_TOOLTIP}"], button[title="${BUTTON_TOOLTIP}"]`
-  );
-  if (!el) return;
-  if (_runReady) {
-    el.style.color = "#ffffff";   // 就绪 → 白
-    el.style.opacity = "1";
-  } else {
-    el.style.color = "";          // 还原默认(灰)
-    el.style.opacity = "";
-  }
-}
-function setRunReady(v) {
-  // 就绪条件 = checkVersionOrBlock 的放行条件:可达 + 版本一致 + 显卡一致
-  _runReady = !!(v && v.reachable && v.match && v.gpu_match !== false);
-  applyRunButtonStyle();
-}
-async function refreshRunReady() {
-  try {
-    setRunReady(await (await bridgeFetch("/modal_bridge/version")).json());
-  } catch (e) { setRunReady(null); }
-}
-
 async function recoverPendingJob() {
   // 丢弃过期的,其余各自恢复(并行,每个一张卡)。过期线与主轮询同一口径(jobDeadline,C8):
   // 没见过 running 的按提交时刻 + 6 小时 + 余量(排队交给云端判死,这里只兜底),见过的按
@@ -3063,7 +3035,6 @@ async function checkVersionOrBlock() {
     log("version check failed, skip:", e);
     return true;  // 检查本身失败不阻塞
   }
-  setRunReady(v);  // 顺便据此把 RunModal 按钮置白(就绪)/灰(需部署)
   if (v.match && v.gpu_match !== false) {
     // 本机 ComfyUI 升级过、云端还是旧版 → 只警告不拦(stale 但能跑),提示重新部署让云端跟上
     if (v.comfyui_match === false) {
@@ -3138,7 +3109,6 @@ async function refreshVerBanner(panel) {
   if (!el) return;
   let v;
   try { v = await (await bridgeFetch("/modal_bridge/version")).json(); } catch (e) { return; }
-  setRunReady(v);  // Setup 里刷新版本时,顺带更新 RunModal 按钮颜色
   const dep = v.reachable ? (v.deployed || "unknown") : t("dlg.ver.notconn");
   const color = v.match ? "#34d399"
     : (v.reachable || v.err_kind === "unauthorized" ? "#fbbf24" : "#9aa");
@@ -3633,9 +3603,6 @@ async function openDeployDialog() {
 // =====================================================================
 // actionBarButtons 注册
 // =====================================================================
-// 注:这两个 tooltip 同时用作 DOM 选择器(下方 querySelector button[title=...]),
-// 不做 i18n(否则切语言后选择器对不上已注册的按钮)。保持稳定英文。
-const BUTTON_TOOLTIP = "Queue on Modal (H100, see Settings)";
 const SETUP_TOOLTIP = "Modal Bridge: deploy / settings (start here)";
 
 app.registerExtension({
@@ -3644,12 +3611,6 @@ app.registerExtension({
   settings: SETTINGS,
 
   actionBarButtons: [
-    {
-      icon: "pi pi-cloud-upload",
-      tooltip: BUTTON_TOOLTIP,
-      label: "RunModal",
-      onClick: queueOnModal,
-    },
     {
       icon: "pi pi-cog",
       tooltip: SETUP_TOOLTIP,
@@ -3660,11 +3621,8 @@ app.registerExtension({
 
   async setup() {
     log("setup() running");
-    doHealthCheck();
-
-    // RunModal 按钮变色:启动查一次部署状态;定时器只按缓存状态重涂(防动作栏重渲染丢样式)
-    refreshRunReady();
-    setInterval(applyRunButtonStyle, 2000);
+    // The standard Queue runs Modal Generate. Do not wake legacy cloud health
+    // endpoints just because the canvas opens; Modal Setup and jobs validate on demand.
 
     // 没配置过 → 提示去点 Setup 部署(零终端);配过了则查 Modal 平台状态,故障就主动预警
     fetchConfig().then(async (cfg) => {
@@ -3684,18 +3642,6 @@ app.registerExtension({
         notify(t("ver.platform_startup"), "warn");  // 启动主动预警:Modal 平台正故障
       }
     });
-
-    // 5 秒后检查 actionBarButtons 是否成功渲染
-    setTimeout(() => {
-      const found = document.querySelector(
-        `button[aria-label="${BUTTON_TOOLTIP}"], button[title="${BUTTON_TOOLTIP}"]`
-      );
-      if (found) {
-        log("✓ actionBarButtons rendered");
-      } else {
-        log("✗ actionBarButtons not rendered, no fallback");
-      }
-    }, 5000);
 
     // history 持久化:启动时检查未完成 job
     recoverPendingJob();

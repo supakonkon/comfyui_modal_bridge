@@ -9,8 +9,9 @@ import comfy.samplers
 import comfy.utils
 from comfy_execution.utils import get_executing_context
 
-from .modal_app.generation_contract import SOCKETS, VERSION
-from .integrated_client import Client, encode_inputs, snapref_hashes, queue_progress
+from .modal_app.generation_contract import (SOCKETS, VERSION, STYLE_SLOT, STYLE_LIMIT,
+                                            parse_style_selection, cycle_seeds, is_reference_socket)
+from .integrated_client import Client, encode_inputs, snapref_hashes, queue_progress, check_style_batch_snapref
 
 
 def _one(value, name):
@@ -100,6 +101,75 @@ class ModalModelChoice:
         return (kwargs[key], False)
 
 
+class StyleInputs(dict):
+    """Numbered optional sockets grow in the browser; accept saved higher slots."""
+    def __contains__(self, key):
+        return super().__contains__(key) or (
+            isinstance(key, str) and STYLE_SLOT.fullmatch(key) is not None)
+
+    def __getitem__(self, key):
+        if super().__contains__(key):
+            return super().__getitem__(key)
+        if key in self:
+            return ("ANIMA_STYLE_REF", {"lazy": True})
+        raise KeyError(key)
+
+    def get(self, key, default=None):
+        return self[key] if key in self else default
+
+
+def build_style_batch(values, selected, presets, batch_size, seed, character_strength):
+    """Trim references in deterministic order before encoding/transferring assets."""
+    selected = selected[:batch_size]
+    # Keep at least one Style picture if there are unusually many Chara pictures.
+    budget = STYLE_LIMIT - 1
+    total = 0
+    for name in ("character", "character_2"):
+        image = values.get(name)
+        if image is None or character_strength <= 0:
+            values.pop(name, None)
+            continue
+        total += int(image.shape[0])
+        count = min(budget, int(image.shape[0]))
+        if count:
+            values[name] = image[:count]
+            budget -= count
+        else:
+            values.pop(name, None)
+    used = STYLE_LIMIT - 1 - budget
+    styles, skipped = [], []
+    for slot in selected:
+        if used >= STYLE_LIMIT and (presets.get(slot) is None or all(v is None for v in presets[slot])):
+            skipped.append(slot)
+            continue
+        pair = _one(presets.get(slot), slot)
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2 or pair[0] is None:
+            raise ValueError("Expected a Style Reference Set: " + slot)
+        refs = []
+        for image in pair:
+            if image is None:
+                continue
+            if len(image.shape) != 4 or image.shape[0] != 1 or image.shape[-1] != 3:
+                raise ValueError("Style Reference Set requires single RGB images: " + slot)
+            total += 1
+            if used >= STYLE_LIMIT:
+                continue
+            used += 1
+            key = f"style_batch_{used}"
+            values[key] = image
+            refs.append(key)
+        if refs:
+            styles.append({"slot": slot, "refs": refs})
+    if not styles:
+        raise ValueError("No usable selected Style reference")
+    warning = ""
+    if total > used or skipped:
+        warning = (f"SnapRef reference limit: retained {used}/{STYLE_LIMIT} pictures, "
+                   f"{len(styles)} of {len(selected)} styles; trailing references omitted.")
+    return {"styles": styles, "cycle_seeds": cycle_seeds(seed, batch_size, len(styles)),
+            "warning": warning}
+
+
 class ModalGenerate:
     @classmethod
     def INPUT_TYPES(cls):
@@ -134,13 +204,15 @@ class ModalGenerate:
             "width": ("INT", {"default": 1024, "min": 16, "max": 16384, "step": 8}),
             "height": ("INT", {"default": 1024, "min": 16, "max": 16384, "step": 8}),
             "batch_size": ("INT", {"default": 1, "min": 1, "max": 4096}),
-        }, "optional": {
+        }, "optional": StyleInputs({
             **{name: ("IMAGE", lazy) for name in SOCKETS[:5]},
             "init_mask": ("MASK", lazy),
             "init_repeat": ("INT", {"default": 0, "min": 0, "max": 4096, "lazy": True,
                                    "tooltip": "0 uses Batch Size; otherwise the original Repeat Latent Batch count."}),
             "loras": ("MODAL_LORAS",),
-        }, "hidden": {"unique_id": "UNIQUE_ID", "dynprompt": "DYNPROMPT",
+            "style_selection": ("STRING", {"default": ""}),
+            "style_preset_1": ("ANIMA_STYLE_REF", lazy),
+        }), "hidden": {"unique_id": "UNIQUE_ID", "dynprompt": "DYNPROMPT",
                        "execution_list": "EXECUTION_LIST"}}
 
     INPUT_IS_LIST = True
@@ -157,14 +229,44 @@ class ModalGenerate:
         node_id = _one(unique_id, "unique_id")
         prompt = _one(dynprompt, "dynprompt")
         connected = prompt.get_node(node_id)["inputs"]
-        keys = []
+        keys, active = [], []
         if _one(snapref_enabled, "snapref_enabled"):
-            keys += list(SOCKETS[:4]) + ["adapter", "character_mode", "character_strength",
-                                         "style_strength", "fidelity", "two_characters"]
+            selection = parse_style_selection(_one(kwargs["style_selection"], "style_selection")
+                                              if kwargs.get("style_selection") is not None else "")
+            active = selection[:_one(kwargs["batch_size"], "batch_size")] if selection else []
+            if any(key not in connected for key in active):
+                raise ValueError("Selected Style Reference Set is not connected")
+            keys += list(SOCKETS[:2]) if active else list(SOCKETS[:4])
+            keys += ["adapter", "character_mode", "character_strength",
+                     "style_strength", "fidelity", "two_characters"]
         if _one(init_enabled, "init_enabled"):
             keys += list(SOCKETS[4:]) + ["init_repeat"]
-        return [k for k in keys if k in connected and
-                (k not in kwargs or all(v is None for v in kwargs[k]))]
+        pending = [k for k in keys if k in connected and
+                   (kwargs.get(k) is None or all(v is None for v in kwargs[k]))]
+        if pending or not active:
+            return pending
+        if _one(kwargs["style_strength"], "style_strength") <= 0:
+            return []
+        # Evaluate ordered styles only until the reference budget runs out.
+        # Chara pictures are already evaluated, so no GPU/transport work is
+        # spent for styles that cannot contribute to the resulting batch.
+        char_count = 0
+        if _one(kwargs["character_strength"], "character_strength") > 0:
+            for name in SOCKETS[:2]:
+                image = _images(kwargs.get(name))
+                if image is not None:
+                    char_count += int(image.shape[0])
+        budget = STYLE_LIMIT - min(STYLE_LIMIT - 1, char_count)
+        for slot in active:
+            if budget <= 0:
+                break
+            if kwargs.get(slot) is None or all(v is None for v in kwargs[slot]):
+                return [slot]
+            pair = _one(kwargs[slot], slot)
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2 or pair[0] is None:
+                raise ValueError("Expected a Style Reference Set: " + slot)
+            budget -= sum(v is not None for v in pair)
+        return []
 
     def generate(self, unique_id, dynprompt, execution_list, **kwargs):
         started_at = time.monotonic()
@@ -206,13 +308,28 @@ class ModalGenerate:
         def val(name):
             return _one(kwargs[name], name)
         snap_on, init_on = val("snapref_enabled"), val("init_enabled")
+        selection = parse_style_selection(val("style_selection") if kwargs.get("style_selection") is not None else "")
+        if not snap_on:
+            selection = []
         values = {}
         for name in SOCKETS:
             if (name in SOCKETS[:4] and snap_on) or (name in SOCKETS[4:] and init_on):
+                if selection and name in SOCKETS[2:4]:
+                    continue
                 values[name] = _images(kwargs.get(name))
+        style_batch = None
+        if selection and val("style_strength") > 0:
+            if init_on and "init_repeat" in kwargs and val("init_repeat") not in (0, val("batch_size")):
+                raise ValueError("Style batch requires Init repeat to equal Batch Size (or 0)")
+            check_style_batch_snapref()
+            style_batch = build_style_batch(values, selection, kwargs, val("batch_size"),
+                                            val("seed"), val("character_strength"))
+            if style_batch["warning"]:
+                print("[modal_bridge] WARNING: " + style_batch["warning"], flush=True)
+                progress("style_warning", {"message": style_batch["warning"]})
         client = Client()
         assets, encoded, refresh_ids = encode_inputs(values, client.cache)
-        has_refs = any(name in assets for name in SOCKETS[:4])
+        has_refs = any(is_reference_socket(name) for name in assets)
         snap = dict(enabled=snap_on, adapter=val("adapter") if snap_on else "none",
                     character_mode=val("character_mode") if snap_on else "Character",
                     character_strength=val("character_strength") if snap_on else 1.0,
@@ -233,6 +350,8 @@ class ModalGenerate:
                        sampling={k: val(k) for k in ("seed", "steps", "cfg", "sampler", "scheduler",
                                                      "denoise", "width", "height", "batch_size")},
                        assets=assets)
+        if style_batch is not None:
+            request["style_batch"] = style_batch
         import nodes
         browser = nodes.NODE_CLASS_MAPPINGS.get("DanbooruBrowser")
         history = []
@@ -315,3 +434,4 @@ NODE_CLASS_MAPPINGS = {"ModalGenerate": ModalGenerate, "ModalLoRA": ModalLoRA,
 NODE_DISPLAY_NAME_MAPPINGS = {"ModalGenerate": "Modal Generate", "ModalLoRA": "Modal LoRA",
                               "ModalModelChoice": "Modal Model Choice", "ModalRecover": "Modal Recover Result",
                               "ModalJobSettings": "Modal Job Settings"}
+

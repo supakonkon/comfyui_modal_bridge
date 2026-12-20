@@ -49,3 +49,36 @@ Do not export private prompts or widget values to GitHub. The new node must use 
 - Connect the IMAGE output to the original downstream standard SaveImage. With the NAS container TZ=Asia/Tokyo, use the standard backend filename tokens `%year%-%month%-%day%/` before the original basename/prefix to retain the SwarmUI JST date folders at save time (do not duplicate an existing date prefix). Standard SaveImage uses its own counter, not RunModal’s legacy filename pattern. Confirm the original metadata, output count and history on a deliberately authorized run.
 
 A redacted graph inspection can establish wiring, but cannot recreate omitted widget values or original choice labels. The migration is not complete until both original local graphs are edited and tested. Do not replace the originals or claim output equivalence from this guide alone.
+
+## Style cycling inside one true batch (Issue #6)
+
+Connect each companion **Style Reference Set** output (ANIMA_STYLE_REF) directly to
+Modal Generate's numbered `style_preset_1`, `style_preset_2`, etc. inputs. A spare
+socket is added when the last socket is connected. Click **Style 循環を選択** and
+select the presets in the desired order, then Apply. The selection is saved in
+the workflow; an empty selection leaves the existing `style` / `style_2`
+inputs and sampling behavior unchanged. SnapRef OFF ignores the selection.
+
+With batch size 4 and selected A, B, C, the output rows use A, B, C, A.
+The first three rows share identical initial noise derived from the normal
+seed; the fourth uses a new deterministic pseudorandom 64-bit seed. Each wrap
+starts a new seed. Settings records the resolved order and every cycle seed.
+Stochastic samplers may inject additional noise during sampling; this does
+not promise identical noise at every denoising step.
+
+Eight is the number of actual SnapRef **input references**, not output images.
+Shared character references have priority; at least one style reference is
+reserved. References are admitted in selected style order, reference1 before
+reference2. If a pair only partly fits, keep reference1. Unused trailing styles
+are not evaluated or transferred; the remaining styles are cycled. The node
+reports a warning in the UI and NAS log and records it in the request. Styles
+beyond the current batch size are not evaluated. Batch size itself is unchanged.
+
+The GPU reuses SnapRef's existing Mix engine and attention implementation,
+with a Bridge-owned, per-job row-class policy; no upstream files are modified.
+The reference groups are not mixed across batch rows. A single Modal job
+calls the sampler once on the full latent batch; Init repeat must be 0 or
+equal to Batch Size. An incompatible local SnapRef factory or unknown CFG
+layout is an explicit error rather than silent cross-style contamination.
+Actual GPU memory and speed must be validated on the installed runtime.
+Redeploy from Modal Setup after installing this Bridge revision.

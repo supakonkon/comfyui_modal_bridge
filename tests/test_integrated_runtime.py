@@ -13,10 +13,10 @@ from unittest.mock import patch
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "modal_app"))
-from generation_contract import request_digest, validate, runtime_identity  # noqa: E402
+from generation_contract import request_digest, validate, runtime_identity, cycle_seeds, style_rows, required_models  # noqa: E402
 from tensor_codec import encode, decode  # noqa: E402
 from integrated_control import Coordinator, Busy, LOCK  # noqa: E402
-from gpu_runtime import ProgressPublisher, sample_latent  # noqa: E402
+from gpu_runtime import ProgressPublisher, sample_latent, StyleBatchRules, apply_style_batch  # noqa: E402
 
 
 class Volume:
@@ -83,6 +83,115 @@ class IntegratedTest(unittest.TestCase):
         self.assertEqual(result, {"samples": "result", "batch_index": [0],
                                   "noise_mask": "mask", "other": 42})
         self.assertEqual(latent["samples"], "input")
+
+    def test_style_batch_wire_contract_preserves_order_and_seed_cycles(self):
+        r = request()
+        r["sampling"]["batch_size"] = 4
+        r["snapref"].update(enabled=True, adapter="SnapRef.safetensors",
+                            source_hashes={k: "c"*64 for k in (
+                                "__init__.py", "adapter_info.py", "mix.py", "mix_attention.py",
+                                "mix_rules.py", "simple.py")})
+        slots = ["style_preset_3", "style_preset_1", "style_preset_2"]
+        for i in range(1, 4):
+            r["assets"][f"style_batch_{i}"] = dict(id=str(i)*64, dtype="float32", shape=[1,8,8,3], layout="BHWC")
+        styles = [dict(slot=slot, refs=[f"style_batch_{i}"]) for i, slot in enumerate(slots, 1)]
+        r["style_batch"] = dict(styles=styles, cycle_seeds=cycle_seeds(42, 4, 3), warning="")
+        self.assertEqual(validate(r), r)
+        self.assertEqual(style_rows(r["style_batch"], 4), [*slots, slots[0]])
+        self.assertEqual(r["style_batch"]["cycle_seeds"][0], 42)
+        self.assertNotEqual(r["style_batch"]["cycle_seeds"][1], 42)
+        self.assertIn(("loras", "SnapRef.safetensors"), required_models(r))
+        different = copy.deepcopy(r)
+        different["style_batch"]["styles"].reverse()
+        self.assertNotEqual(request_digest(r), request_digest(different))
+        bad = copy.deepcopy(r)
+        bad["style_batch"]["cycle_seeds"] = [42, 42]
+        with self.assertRaises(ValueError):
+            validate(bad)
+        bad = copy.deepcopy(r)
+        bad["assets"]["style_batch_4"] = bad["assets"]["style_batch_1"]
+        with self.assertRaises(ValueError):
+            validate(bad)
+
+    def test_style_mix_routes_exact_rows_in_each_cfg_chunk(self):
+        rules = StyleBatchRules(types.SimpleNamespace(), [0, 1], [[2], [3, 4], [5]], 4)
+        weights = [1.0]*6
+        def read_map(flags, negative=0.0, off=False):
+            return {row: [i for i, _ in groups] for rows, groups in
+                    rules.row_classes(weights, flags, 4, negative, off) for row in rows}
+        expected = {0:[0,1,2], 1:[0,1,3,4], 2:[0,1,5], 3:[0,1,2]}
+        self.assertEqual(read_map([0]), expected)
+        self.assertEqual(read_map([1,0]), {**{i:[] for i in range(4)}, **{i+4:v for i,v in expected.items()}})
+        self.assertEqual(read_map([0,1], negative=.5), {**expected, **{i+4:v for i,v in expected.items()}})
+        self.assertEqual(read_map([0,1], off=True), {i:[] for i in range(8)})
+        with self.assertRaises(RuntimeError):
+            rules.row_classes(weights, [0], 2)
+
+    def test_style_engine_is_created_with_private_rules_and_unmodified_upstream(self):
+        core = types.ModuleType("_style_test_snapref")
+        mix = types.ModuleType("_style_test_snapref.mix")
+        refs = {k:np.zeros((1,8,8,3),dtype=np.float32) for k in ("character","style_batch_1","style_batch_2")}
+        original_rules = types.SimpleNamespace(row_classes=lambda *args: None)
+        attention = object()
+        calls = []
+        def factory(c, rules, attn):
+            calls.append((c, rules, attn))
+            def engine(model, clip, vae, adapter, pictures, fidelity, two_characters=False):
+                self.assertEqual(len(pictures), 3)
+                self.assertEqual([mode for _,mode,_ in pictures], ["char","style","style"])
+                self.assertTrue(two_characters)
+                return "patched-model"
+            return engine
+        mix.make_engine = factory
+        mix.CHARACTER_MODES = {"Character": "char"}
+        core._mix, core._mix_rules, core._mix_attention = mix, original_rules, attention
+        cls = type("SnapRefMixSockets", (), {"__module__": mix.__name__})
+        snap = request()["snapref"]
+        snap.update(adapter="test", two_characters=True)
+        style_batch = {"styles":[{"slot":"style_preset_1","refs":["style_batch_1"]},
+                                 {"slot":"style_preset_2","refs":["style_batch_2"]}]}
+        with patch.dict(sys.modules, {core.__name__:core, mix.__name__:mix}):
+            result = apply_style_batch("model","clip","vae",cls,snap,{"batch_size":4},style_batch,refs.get)
+        self.assertEqual(result, "patched-model")
+        self.assertIs(calls[0][0], core)
+        self.assertIs(calls[0][2], attention)
+        self.assertIs(core._mix_rules, original_rules)
+        self.assertIsNot(calls[0][1], original_rules)
+
+    def test_one_sampler_call_with_new_noise_only_after_style_wrap(self):
+        class Tensor:
+            def __init__(self, a):
+                self.a = np.array(a)
+                self.shape, self.ndim = self.a.shape, self.a.ndim
+            def __getitem__(self, key):
+                return Tensor(self.a[key])
+            def repeat(self, reps):
+                return Tensor(np.tile(self.a, reps))
+        calls, noises = [], []
+        torch = types.ModuleType("torch")
+        torch.cat = lambda xs, dim=0: Tensor(np.concatenate([x.a for x in xs], axis=dim))
+        comfy = types.ModuleType("comfy")
+        comfy.__path__ = []
+        comfy.sample = types.ModuleType("comfy.sample")
+        comfy.utils = types.ModuleType("comfy.utils")
+        comfy.utils.PROGRESS_BAR_ENABLED = True
+        comfy.sample.fix_empty_latent_channels = lambda m, x, spatial, temporal: x
+        def noise(x, seed, indices):
+            noises.append(seed)
+            return Tensor(np.full(x.shape, len(noises)))
+        comfy.sample.prepare_noise = noise
+        def sampling(*args, **kwargs):
+            calls.append(args)
+            return args[1]
+        comfy.sample.sample = sampling
+        s = request()["sampling"]
+        s["batch_size"] = 4
+        plan = dict(styles=[{}, {}, {}], cycle_seeds=cycle_seeds(42,4,3))
+        with patch.dict(sys.modules, {"comfy":comfy,"comfy.sample":comfy.sample,"comfy.utils":comfy.utils,"torch":torch}):
+            result = sample_latent("model",s,"pos","neg",{"samples":Tensor(np.zeros((4,2)))},style_batch=plan)
+        self.assertEqual(len(calls),1)
+        self.assertEqual(noises,plan["cycle_seeds"])
+        np.testing.assert_array_equal(result["samples"].a, [[1,1],[1,1],[1,1],[2,2]])
 
     def test_telemetry_deadline_failure_and_backoff_keep_generation_independent(self):
         writes = []
@@ -388,6 +497,45 @@ class RecoveryTest(unittest.TestCase):
         with self.cache.transaction() as db:
             self.assertEqual(db.execute("SELECT frequency FROM assets WHERE id=?", (aid,)).fetchone()[0], 1.0)
 
+    def test_style_factory_preflight_rejects_incompatible_upstream(self):
+        (self.root / "mix.py").write_text("def make_engine(core, rules, attention): pass\n")
+        rules = self.root / "mix_rules.py"
+        rules.write_text("def row_classes(weights, flags, rows_per_flag, negative=0.0, off=False): pass\n")
+        self.client.check_style_batch_snapref(self.root)
+        rules.write_text("def row_classes(weights, flags): pass\n")
+        with self.assertRaisesRegex(RuntimeError, "no Modal job submitted"):
+            self.client.check_style_batch_snapref(self.root)
+
+    def test_style_reference_limit_trims_tail_and_cycles_remaining_styles(self):
+        comfy = types.ModuleType("comfy")
+        comfy.__path__ = []
+        comfy.samplers = types.ModuleType("comfy.samplers")
+        comfy.utils = types.ModuleType("comfy.utils")
+        execution = types.ModuleType("comfy_execution")
+        execution.__path__ = []
+        execution.utils = types.ModuleType("comfy_execution.utils")
+        execution.utils.get_executing_context = lambda: None
+        with patch.dict(sys.modules, {"comfy": comfy, "comfy.samplers": comfy.samplers,
+                                      "comfy.utils": comfy.utils, "comfy_execution": execution,
+                                      "comfy_execution.utils": execution.utils,
+                                      "torch": types.ModuleType("torch"),
+                                      "folder_paths": types.ModuleType("folder_paths")}):
+            node = importlib.import_module("_integrated_nas_test.integrated_node")
+            names = [f"style_preset_{i}" for i in range(1,5)]
+            img = np.zeros((1,8,8,3),dtype=np.float32)
+            values = dict(character=img,character_2=img)
+            presets = {k:[(img,img)] for k in names[:3]}
+            plan = node.build_style_batch(values,names,presets,4,42,1.0)
+            self.assertEqual(len(values),8)
+            self.assertEqual(style_rows(plan,4),[*names[:3],names[0]])
+            self.assertTrue(plan["warning"])
+            self.assertEqual(plan["cycle_seeds"],cycle_seeds(42,4,3))
+            # If only one ref fits, keep that style with its first image.
+            values = {"character": np.zeros((3,8,8,3),dtype=np.float32)}
+            plan = node.build_style_batch(values,names,presets,4,42,1.0)
+            self.assertEqual(len(plan["styles"][-1]["refs"]),1)
+            self.assertTrue(plan["warning"])
+
     def test_model_selection_never_combines_exclusive_lora_and_snapref(self):
         # Import the actual node without CUDA/ComfyUI; only the pure selection
         # and its lazy dependency contract are under test here.
@@ -658,3 +806,4 @@ class RecoveryTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

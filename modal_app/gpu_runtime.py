@@ -5,6 +5,7 @@ No server, workflow executor, or automatic custom-node discovery.
 from __future__ import annotations
 import hashlib
 import importlib.util
+import math
 import os
 from pathlib import Path
 import sys
@@ -121,7 +122,93 @@ class ProgressPublisher:
                     write_s=self.write_s)
 
 
-def sample_latent(model, sampling, positive, negative, latent, report=None):
+class StyleBatchRules:
+    """A private, job-local rule provider for SnapRef's existing make_engine."""
+    def __init__(self, upstream, shared, groups, batch_size):
+        self.upstream = upstream
+        self.shared = tuple(shared)
+        self.groups = tuple(tuple(group) for group in groups)
+        self.batch_size = batch_size
+        self.picture_count = len(self.shared) + sum(len(group) for group in self.groups)
+        if not self.groups or any(not group for group in self.groups):
+            raise ValueError("Empty Style group")
+
+    def __getattr__(self, name):
+        return getattr(self.upstream, name)
+
+    def row_classes(self, weights, flags, rows_per_flag, negative=0.0, off=False):
+        # The standard Comfy sampler can separate CFG chunks, but each chunk
+        # must still contain the complete image batch in its original order.
+        if rows_per_flag != self.batch_size or len(weights) != self.picture_count:
+            raise RuntimeError("SnapRef Style batch layout changed; refusing ambiguous references")
+        if not flags or any(flag not in (0, 1) for flag in flags):
+            raise RuntimeError("Unsupported SnapRef CFG flags for Style batch")
+        classes = {}
+        for chunk, flag in enumerate(flags):
+            for row in range(rows_per_flag):
+                indices = self.shared + self.groups[row % len(self.groups)]
+                strength = 1.0 if flag == 0 else negative
+                groups = () if off or strength <= 0 else tuple(
+                    (i, math.log(weights[i]) + math.log(strength)) for i in indices)
+                classes.setdefault(groups, []).append(chunk * rows_per_flag + row)
+        return [(rows, list(groups)) for groups, rows in classes.items()]
+
+
+def apply_style_batch(model, clip, vae, snapref_class, r, s, style_batch, tensor):
+    # The class came from the fingerprint-verified isolated package. Use
+    # the upstream factory and its injected rules argument, not a monkey patch.
+    owner = snapref_class.__module__
+    core = sys.modules.get(owner)
+    if not hasattr(core, "_mix"):
+        core = sys.modules.get(owner.rpartition(".")[0])
+    mix = getattr(core, "_mix", None)
+    upstream = getattr(core, "_mix_rules", None)
+    attention = getattr(core, "_mix_attention", None)
+    factory = getattr(mix, "make_engine", None)
+    if not callable(factory) or not callable(getattr(upstream, "row_classes", None)) or attention is None:
+        raise RuntimeError("Installed SnapRef does not expose the compatible Mix engine factory; "
+                           "Style batch cannot run without an upstream source change")
+    pictures, shared, groups = [], [], []
+    mode = mix.CHARACTER_MODES[r["character_mode"]]
+    for key in SOCKETS[:2]:
+        image = tensor(key)
+        if image is not None and r["character_strength"] > 0:
+            for i in range(image.shape[0]):
+                shared.append(len(pictures))
+                pictures.append((image[i:i+1], mode, r["character_strength"]))
+    for style in style_batch["styles"]:
+        group = []
+        for key in style["refs"]:
+            image = tensor(key)
+            if image is None or image.shape[0] != 1:
+                raise RuntimeError("Missing or invalid Style batch image")
+            group.append(len(pictures))
+            pictures.append((image, "style", r["style_strength"]))
+        groups.append(group)
+    rules = StyleBatchRules(upstream, shared, groups, s["batch_size"])
+    engine = factory(core, rules, attention)
+    return engine(model, clip, vae, r["adapter"], pictures, r["fidelity"],
+                  two_characters=r["two_characters"])
+
+
+def style_cycle_noise(image, style_batch, prepare_noise):
+    """Each cycle shares initial noise; later cycles have independent seeds."""
+    import torch
+    count = len(style_batch["styles"])
+    size = int(image.shape[0])
+    blocks = []
+    for cycle, seed in enumerate(style_batch["cycle_seeds"]):
+        n = min(count, size - cycle * count)
+        if n <= 0:
+            raise RuntimeError("Unexpected Style cycle seed count")
+        first = prepare_noise(image[:1], seed, None)
+        blocks.append(first.repeat((n,) + (1,) * (first.ndim - 1)))
+    if sum(int(block.shape[0]) for block in blocks) != size:
+        raise RuntimeError("Style cycle does not cover the actual latent batch")
+    return torch.cat(blocks, dim=0)
+
+
+def sample_latent(model, sampling, positive, negative, latent, report=None, style_batch=None):
     """Match the native KSampler path with an explicit actual-step callback.
 
     Pure runtime has no preview/server requirement. Avoid observing a global
@@ -133,7 +220,12 @@ def sample_latent(model, sampling, positive, negative, latent, report=None):
     image = comfy.sample.fix_empty_latent_channels(
         model, latent["samples"], latent.get("downscale_ratio_spacial", None),
         latent.get("downscale_ratio_temporal", None))
-    noise = comfy.sample.prepare_noise(image, s["seed"], latent.get("batch_index"))
+    if style_batch is not None:
+        if image.shape[0] != s["batch_size"]:
+            raise RuntimeError("Style rotation requires actual latent batch == Batch Size")
+        noise = style_cycle_noise(image, style_batch, comfy.sample.prepare_noise)
+    else:
+        noise = comfy.sample.prepare_noise(image, s["seed"], latent.get("batch_index"))
     def callback(step, x0, x, total_steps):
         if report is not None:
             report(step + 1, total_steps)
@@ -161,6 +253,7 @@ def generate(nodes, request, read_asset, snapref_class=None, progress=None,
     for kind, name in required_models(request):
         folder_paths.get_full_path_or_raise(kind, name)
     m, s, r = request["models"], request["sampling"], request["snapref"]
+    style_batch = request.get("style_batch")
     if s["sampler"] not in comfy.samplers.KSampler.SAMPLERS or s["scheduler"] not in comfy.samplers.KSampler.SCHEDULERS:
         raise ValueError("Unsupported sampler or scheduler")
     if not hasattr(comfy.sd.CLIPType, m["clip_type"].upper()):
@@ -191,7 +284,12 @@ def generate(nodes, request, read_asset, snapref_class=None, progress=None,
         for i, lora in enumerate(request["loras"]):
             model, clip = stage("lora_"+str(i), lambda: loader.load_lora(
                 model, clip, lora["name"], lora["strength_model"], lora["strength_clip"]))
-        if r["enabled"] and any(k in request["assets"] for k in SOCKETS[:4]):
+        if style_batch is not None:
+            if snapref_class is None:
+                raise RuntimeError("SnapRef runtime unavailable")
+            model = stage("snapref", lambda: apply_style_batch(
+                model, clip, vae, snapref_class, r, s, style_batch, tensor))
+        elif r["enabled"] and any(k in request["assets"] for k in SOCKETS[:4]):
             if snapref_class is None:
                 raise RuntimeError("SnapRef runtime unavailable")
             model = stage("snapref", lambda: snapref_class().apply(
@@ -210,7 +308,8 @@ def generate(nodes, request, read_asset, snapref_class=None, progress=None,
         else:
             latent = nodes.EmptyLatentImage().generate(s["width"], s["height"], s["batch_size"])[0]
         latent = stage("sampling", lambda: sample_latent(
-            model, s, pos, neg, latent, sampling_progress))
+            model, s, pos, neg, latent, sampling_progress, style_batch))
         image = stage("decode", lambda: nodes.VAEDecode().decode(vae, latent)[0].detach().cpu().contiguous())
         manifest, blob = stage("result_encode", lambda: encode(image.numpy(), "BHWC"))
     return manifest, blob, timings
+

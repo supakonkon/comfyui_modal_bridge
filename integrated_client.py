@@ -1,5 +1,6 @@
 """NAS integrated client: authenticated SDK, durable receipts, no new job on ambiguity."""
 from __future__ import annotations
+import ast
 import hashlib
 import io
 import json
@@ -10,7 +11,7 @@ import uuid
 
 from . import config, local_nodes, modal_volume
 from .integrated_cache import LocalCache
-from .modal_app.generation_contract import digest, request_digest, required_models, SNAPREF_FILES, SOCKETS, runtime_identity
+from .modal_app.generation_contract import digest, request_digest, required_models, SNAPREF_FILES, SOCKETS, STYLE_ASSET, runtime_identity
 from .modal_app.tensor_codec import identify, encode_raw
 
 HERE = Path(__file__).resolve().parent
@@ -51,6 +52,22 @@ def _code_id():
 def snapref_hashes():
     path = HERE.parent / "snapref"
     return {name: hashlib.sha256((path / name).read_bytes()).hexdigest() for name in SNAPREF_FILES}
+
+
+def check_style_batch_snapref(path=None):
+    """Fail on the NAS before staging a paid job if the required factory is absent."""
+    path = Path(path) if path is not None else HERE.parent / "snapref"
+    try:
+        for filename, name, args in (
+                ("mix.py", "make_engine", ["core", "rules", "attention"]),
+                ("mix_rules.py", "row_classes", ["weights", "flags", "rows_per_flag", "negative", "off"])):
+            source = ast.parse((path / filename).read_text(encoding="utf-8"))
+            if not any(isinstance(node, ast.FunctionDef) and node.name == name and
+                       [a.arg for a in node.args.args] == args for node in source.body):
+                raise ValueError(name)
+    except (OSError, SyntaxError, ValueError) as exc:
+        raise RuntimeError("Installed SnapRef lacks the compatible Style batch factory/rules; "
+                           "no Modal job submitted. Update to a compatible SnapRef version.") from exc
 
 
 def read_runtime_health(cfg, modal_sdk=None):
@@ -461,7 +478,7 @@ class Client:
 
 def encode_inputs(values, cache):
     descriptors, encoded, refresh_ids = {}, {}, set()
-    for socket in SOCKETS:
+    for socket in (*SOCKETS, *sorted(k for k in values if STYLE_ASSET.fullmatch(k))):
         value = values.get(socket)
         if value is None:
             continue
@@ -476,3 +493,4 @@ def encode_inputs(values, cache):
             refresh_ids.add(aid)
         encoded[aid] = cached
     return descriptors, encoded, refresh_ids
+

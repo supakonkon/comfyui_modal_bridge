@@ -8,6 +8,9 @@ from pathlib import PurePosixPath
 
 VERSION = 1
 SOCKETS = ("character", "character_2", "style", "style_2", "init_image", "init_mask")
+STYLE_LIMIT = 8
+STYLE_SLOT = re.compile(r"style_preset_[1-9][0-9]{0,3}")
+STYLE_ASSET = re.compile(r"style_batch_[1-8]")
 SNAPREF_FILES = ("__init__.py", "adapter_info.py", "mix.py", "mix_attention.py", "mix_rules.py", "simple.py")
 HEX = re.compile(r"[0-9a-f]{64}")
 JOB = re.compile(r"[0-9a-f]{64}")
@@ -55,9 +58,49 @@ def model_name(name):
     return name
 
 
+def parse_style_selection(raw):
+    if raw in (None, ""):
+        return []
+    require(isinstance(raw, str) and len(raw) <= 10000, "style selection")
+    values = json.loads(raw)
+    require(isinstance(values, list) and len(values) <= 256, "style selection")
+    require(all(isinstance(v, str) and STYLE_SLOT.fullmatch(v) for v in values),
+            "style preset slot")
+    require(len(set(values)) == len(values), "duplicate selected style")
+    return values
+
+
+def cycle_seeds(seed, batch_size, style_count):
+    """Repeat the same initial seed within each cycle; derive new ones reproducibly."""
+    count = (batch_size + style_count - 1) // style_count
+    values = [seed]
+    used = {seed}
+    for cycle in range(1, count):
+        counter = 0
+        while True:
+            raw = hashlib.sha256(f"modal-style-cycle-v1:{seed}:{cycle}:{counter}".encode()).digest()
+            candidate = int.from_bytes(raw[:8], "big")
+            if candidate not in used:
+                used.add(candidate)
+                values.append(candidate)
+                break
+            counter += 1
+    return values
+
+
+def style_rows(style_batch, batch_size):
+    styles = style_batch["styles"]
+    return [styles[i % len(styles)]["slot"] for i in range(batch_size)]
+
+
+def is_reference_socket(socket):
+    return socket in SOCKETS[:4] or bool(STYLE_ASSET.fullmatch(socket))
+
+
 def validate(request):
-    fields(request, ("version", "job_id", "runtime_version", "gpu_tier", "models",
-                     "loras", "positive", "negative", "snapref", "init", "sampling", "assets"))
+    keys = ("version", "job_id", "runtime_version", "gpu_tier", "models",
+            "loras", "positive", "negative", "snapref", "init", "sampling", "assets")
+    fields(request, keys + (("style_batch",) if isinstance(request, dict) and "style_batch" in request else ()))
     require(type(request["version"]) is int and request["version"] == VERSION, "version")
     require(isinstance(request["job_id"], str) and JOB.fullmatch(request["job_id"]), "job_id")
     require(isinstance(request["runtime_version"], str) and HEX.fullmatch(request["runtime_version"]), "runtime_version")
@@ -105,7 +148,33 @@ def validate(request):
     for k in ("sampler", "scheduler"):
         require(isinstance(sampling[k], str) and bool(sampling[k]), k)
     assets = request["assets"]
-    require(isinstance(assets, dict) and set(assets) <= set(SOCKETS), "asset sockets")
+    require(isinstance(assets, dict) and all(isinstance(k, str) for k in assets), "asset sockets")
+    style_batch = request.get("style_batch")
+    if "style_batch" in request:
+        fields(style_batch, ("styles", "cycle_seeds", "warning"))
+        require(snap["enabled"] and snap["style_strength"] > 0, "style batch requires active SnapRef")
+        require(not ({"style", "style_2"} & set(assets)), "ambiguous style batch inputs")
+        require(isinstance(style_batch["styles"], list) and
+                1 <= len(style_batch["styles"]) <= min(STYLE_LIMIT, sampling["batch_size"]), "style batch presets")
+        slots, refs = [], []
+        for style in style_batch["styles"]:
+            fields(style, ("slot", "refs"))
+            require(isinstance(style["slot"], str) and STYLE_SLOT.fullmatch(style["slot"]), "style preset slot")
+            require(isinstance(style["refs"], list) and 1 <= len(style["refs"]) <= 2, "style references")
+            require(all(isinstance(k, str) and STYLE_ASSET.fullmatch(k) for k in style["refs"]), "style reference keys")
+            slots.append(style["slot"])
+            refs += style["refs"]
+        require(len(set(slots)) == len(slots) and len(set(refs)) == len(refs), "duplicate style batch entries")
+        require(set(refs) == {k for k in assets if STYLE_ASSET.fullmatch(k)}, "style batch asset mapping")
+        require(all(k in assets for k in refs), "missing style assets")
+        require(isinstance(style_batch["cycle_seeds"], list) and
+                all(type(v) is int for v in style_batch["cycle_seeds"]) and
+                style_batch["cycle_seeds"] == cycle_seeds(sampling["seed"], sampling["batch_size"], len(slots)), "style cycle seeds")
+        require(isinstance(style_batch["warning"], str) and len(style_batch["warning"]) <= 2048, "style warning")
+        require(not init.get("repeat") or init["repeat"] == sampling["batch_size"], "style batch Init repeat")
+    else:
+        require(not any(STYLE_ASSET.fullmatch(k) for k in assets), "unplanned style assets")
+    require(all(k in SOCKETS or STYLE_ASSET.fullmatch(k) for k in assets), "asset sockets")
     total_refs = 0
     for socket, asset in assets.items():
         fields(asset, ("id", "dtype", "shape", "layout"))
@@ -117,7 +186,9 @@ def validate(request):
             require(asset["layout"] == "BHW" and len(shape) == 3, socket)
         else:
             require(asset["layout"] == "BHWC" and len(shape) == 4 and shape[-1] == 3, socket)
-        if socket in SOCKETS[:4]:
+        if STYLE_ASSET.fullmatch(socket):
+            require(shape[0] == 1, "style reference must contain one picture")
+        if is_reference_socket(socket):
             require(snap["enabled"], "disabled SnapRef asset")
             total_refs += shape[0]
         else:
@@ -146,6 +217,7 @@ def required_models(request):
     m = request["models"]
     items = [("diffusion_models", m["unet"]), ("text_encoders", m["clip"]), ("vae", m["vae"])]
     items += [("loras", l["name"]) for l in request["loras"]]
-    if request["snapref"]["enabled"] and any(s in request["assets"] for s in SOCKETS[:4]):
+    if request["snapref"]["enabled"] and any(is_reference_socket(s) for s in request["assets"]):
         items.append(("loras", request["snapref"]["adapter"]))
     return list(dict.fromkeys(items))
+

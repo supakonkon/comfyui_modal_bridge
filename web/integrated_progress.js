@@ -140,7 +140,7 @@ app.registerExtension({
         enabled = app.extensionManager.setting.get(SETTING) !== false;
         api.addEventListener("modal_bridge.integrated_progress", (event) => {
             const detail = event.detail;
-            if (!detail || detail.prompt_id == null || detail.node == null) return;
+            if (!detail || detail.prompt_id == null || detail.node == null || detail.state === "style_warning") return;
             // Top-level status is independent of canvas visibility and node lookup.
             if (["received", "failed", "cancelled"].includes(detail.state)) {
                 clearStatus(event);
@@ -163,3 +163,4 @@ app.registerExtension({
         });
     },
 });
+

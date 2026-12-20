@@ -259,7 +259,7 @@ class ModalGenerate:
             selection = [] if fixed_plan else parse_style_selection(
                 _one(kwargs["style_selection"], "style_selection")
                 if kwargs.get("style_selection") is not None else "")
-            active = selection[:_one(kwargs["batch_size"], "batch_size")]
+            active = selection[:_one(kwargs["batch_size"], "batch_size")] if selection else []
             keys += list(SOCKETS[:2]) if fixed_plan or active else list(SOCKETS[:4])
             keys += ["adapter", "character_mode", "character_strength", "fidelity", "two_characters"]
             keys += ["style_plan"] if fixed_plan else ["style_strength", "style_use_second"]

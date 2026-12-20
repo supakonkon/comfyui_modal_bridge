@@ -23,6 +23,8 @@ except ModuleNotFoundError as exc:
         raise
 else:
     from .integrated_node import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
+    from .style_prompt import register_style_prompt_handler
+    register_style_prompt_handler()
 
 
 # 注册 routes(import 时副作用)
@@ -43,3 +45,4 @@ except Exception as e:
 
 
 __all__ = ["WEB_DIRECTORY", "NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]
+

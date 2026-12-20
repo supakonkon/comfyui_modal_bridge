@@ -12,6 +12,7 @@ from comfy_execution.utils import get_executing_context
 from .modal_app.generation_contract import (SOCKETS, VERSION, STYLE_SLOT, STYLE_LIMIT,
                                             parse_style_selection, cycle_seeds, is_reference_socket)
 from .integrated_client import Client, encode_inputs, snapref_hashes, queue_progress, check_style_batch_snapref
+from .style_prompt import slot_for_style
 
 
 def _one(value, name):
@@ -105,11 +106,13 @@ class StyleInputs(dict):
     """Numbered optional sockets grow in the browser; accept saved higher slots."""
     def __contains__(self, key):
         return super().__contains__(key) or (
-            isinstance(key, str) and STYLE_SLOT.fullmatch(key) is not None)
+            isinstance(key, str) and (STYLE_SLOT.fullmatch(key) is not None or key == "style_use_second"))
 
     def __getitem__(self, key):
         if super().__contains__(key):
             return super().__getitem__(key)
+        if key == "style_use_second":
+            return ("BOOLEAN", {"lazy": True})
         if key in self:
             return ("ANIMA_STYLE_REF", {"lazy": True})
         raise KeyError(key)
@@ -118,7 +121,7 @@ class StyleInputs(dict):
         return self[key] if key in self else default
 
 
-def build_style_batch(values, selected, presets, batch_size, seed, character_strength):
+def build_style_batch(values, selected, presets, batch_size, seed, character_strength, use_second=True):
     """Trim references in deterministic order before encoding/transferring assets."""
     selected = selected[:batch_size]
     # Keep at least one Style picture if there are unusually many Chara pictures.
@@ -146,7 +149,7 @@ def build_style_batch(values, selected, presets, batch_size, seed, character_str
         if not isinstance(pair, (list, tuple)) or len(pair) != 2 or pair[0] is None:
             raise ValueError("Expected a Style Reference Set: " + slot)
         refs = []
-        for image in pair:
+        for image in pair if use_second else pair[:1]:
             if image is None:
                 continue
             if len(image.shape) != 4 or image.shape[0] != 1 or image.shape[-1] != 3:
@@ -168,6 +171,27 @@ def build_style_batch(values, selected, presets, batch_size, seed, character_str
                    f"{len(styles)} of {len(selected)} styles; trailing references omitted.")
     return {"styles": styles, "cycle_seeds": cycle_seeds(seed, batch_size, len(styles)),
             "warning": warning}
+
+
+def unpack_style_plan(raw):
+    plan = _one(raw, "Style Plan")
+    if not isinstance(plan, dict) or set(plan) != {"cycle", "strength", "groups"}:
+        raise ValueError("Expected Style Plan from Style Preset Switch")
+    if type(plan["cycle"]) is not bool or not isinstance(plan["groups"], (tuple, list)):
+        raise ValueError("Invalid Style Plan")
+    strength = float(plan["strength"])
+    if not 0 <= strength <= 2:
+        raise ValueError("Invalid Style Plan strength")
+    slots, presets = [], {}
+    for key, pair in plan["groups"]:
+        slot = slot_for_style(key)
+        if slot in presets or not isinstance(pair, (tuple, list)) or len(pair) != 2 or pair[0] is None:
+            raise ValueError("Invalid Style Plan reference group")
+        slots.append(slot)
+        presets[slot] = [pair]
+    if not plan["cycle"] and len(slots) > 1:
+        raise ValueError("Single Style Plan contains multiple presets")
+    return plan["cycle"], strength, slots, presets
 
 
 class ModalGenerate:
@@ -211,7 +235,7 @@ class ModalGenerate:
                                    "tooltip": "0 uses Batch Size; otherwise the original Repeat Latent Batch count."}),
             "loras": ("MODAL_LORAS",),
             "style_selection": ("STRING", {"default": ""}),
-            "style_preset_1": ("ANIMA_STYLE_REF", lazy),
+            "style_plan": ("ANIMA_STYLE_PLAN", lazy),
         }), "hidden": {"unique_id": "UNIQUE_ID", "dynprompt": "DYNPROMPT",
                        "execution_list": "EXECUTION_LIST"}}
 
@@ -231,14 +255,14 @@ class ModalGenerate:
         connected = prompt.get_node(node_id)["inputs"]
         keys, active = [], []
         if _one(snapref_enabled, "snapref_enabled"):
-            selection = parse_style_selection(_one(kwargs["style_selection"], "style_selection")
-                                              if kwargs.get("style_selection") is not None else "")
-            active = selection[:_one(kwargs["batch_size"], "batch_size")] if selection else []
-            if any(key not in connected for key in active):
-                raise ValueError("Selected Style Reference Set is not connected")
-            keys += list(SOCKETS[:2]) if active else list(SOCKETS[:4])
-            keys += ["adapter", "character_mode", "character_strength",
-                     "style_strength", "fidelity", "two_characters"]
+            fixed_plan = "style_plan" in connected
+            selection = [] if fixed_plan else parse_style_selection(
+                _one(kwargs["style_selection"], "style_selection")
+                if kwargs.get("style_selection") is not None else "")
+            active = selection[:_one(kwargs["batch_size"], "batch_size")]
+            keys += list(SOCKETS[:2]) if fixed_plan or active else list(SOCKETS[:4])
+            keys += ["adapter", "character_mode", "character_strength", "fidelity", "two_characters"]
+            keys += ["style_plan"] if fixed_plan else ["style_strength", "style_use_second"]
         if _one(init_enabled, "init_enabled"):
             keys += list(SOCKETS[4:]) + ["init_repeat"]
         pending = [k for k in keys if k in connected and
@@ -247,9 +271,6 @@ class ModalGenerate:
             return pending
         if _one(kwargs["style_strength"], "style_strength") <= 0:
             return []
-        # Evaluate ordered styles only until the reference budget runs out.
-        # Chara pictures are already evaluated, so no GPU/transport work is
-        # spent for styles that cannot contribute to the resulting batch.
         char_count = 0
         if _one(kwargs["character_strength"], "character_strength") > 0:
             for name in SOCKETS[:2]:
@@ -257,15 +278,18 @@ class ModalGenerate:
                 if image is not None:
                     char_count += int(image.shape[0])
         budget = STYLE_LIMIT - min(STYLE_LIMIT - 1, char_count)
+        use_second = _one(kwargs["style_use_second"], "Style2") if kwargs.get("style_use_second") is not None else True
         for slot in active:
             if budget <= 0:
                 break
+            if slot not in connected:
+                raise ValueError("Selected Style Reference Set is not connected: " + slot)
             if kwargs.get(slot) is None or all(v is None for v in kwargs[slot]):
                 return [slot]
             pair = _one(kwargs[slot], slot)
             if not isinstance(pair, (list, tuple)) or len(pair) != 2 or pair[0] is None:
                 raise ValueError("Expected a Style Reference Set: " + slot)
-            budget -= sum(v is not None for v in pair)
+            budget -= sum(v is not None for v in (pair if use_second else pair[:1]))
         return []
 
     def generate(self, unique_id, dynprompt, execution_list, **kwargs):
@@ -308,22 +332,35 @@ class ModalGenerate:
         def val(name):
             return _one(kwargs[name], name)
         snap_on, init_on = val("snapref_enabled"), val("init_enabled")
-        selection = parse_style_selection(val("style_selection") if kwargs.get("style_selection") is not None else "")
-        if not snap_on:
-            selection = []
+        fixed_plan = snap_on and kwargs.get("style_plan") is not None
+        selection, preset_values = [], kwargs
+        style_strength = val("style_strength") if snap_on and not fixed_plan else 1.0
+        use_second = val("style_use_second") if kwargs.get("style_use_second") is not None else True
+        single_pair = None
+        if fixed_plan:
+            cycle, style_strength, slots, preset_values = unpack_style_plan(kwargs["style_plan"])
+            if cycle:
+                selection = slots
+                use_second = True  # the switch already resolved Style2
+            elif slots:
+                single_pair = _one(preset_values[slots[0]], slots[0])
+        elif snap_on:
+            selection = parse_style_selection(val("style_selection") if kwargs.get("style_selection") is not None else "")
         values = {}
         for name in SOCKETS:
             if (name in SOCKETS[:4] and snap_on) or (name in SOCKETS[4:] and init_on):
-                if selection and name in SOCKETS[2:4]:
+                if (selection or fixed_plan) and name in SOCKETS[2:4]:
                     continue
                 values[name] = _images(kwargs.get(name))
+        if single_pair is not None and style_strength > 0:
+            values.update(style=single_pair[0], style_2=single_pair[1])
         style_batch = None
-        if selection and val("style_strength") > 0:
+        if selection and style_strength > 0:
             if init_on and "init_repeat" in kwargs and val("init_repeat") not in (0, val("batch_size")):
                 raise ValueError("Style batch requires Init repeat to equal Batch Size (or 0)")
             check_style_batch_snapref()
-            style_batch = build_style_batch(values, selection, kwargs, val("batch_size"),
-                                            val("seed"), val("character_strength"))
+            style_batch = build_style_batch(values, selection, preset_values, val("batch_size"),
+                                            val("seed"), val("character_strength"), use_second)
             if style_batch["warning"]:
                 print("[modal_bridge] WARNING: " + style_batch["warning"], flush=True)
                 progress("style_warning", {"message": style_batch["warning"]})
@@ -333,7 +370,7 @@ class ModalGenerate:
         snap = dict(enabled=snap_on, adapter=val("adapter") if snap_on else "none",
                     character_mode=val("character_mode") if snap_on else "Character",
                     character_strength=val("character_strength") if snap_on else 1.0,
-                    style_strength=val("style_strength") if snap_on else 1.0,
+                    style_strength=style_strength,
                     fidelity=val("fidelity") if snap_on else 1.0,
                     two_characters=val("two_characters") if snap_on else False,
                     source_hashes=snapref_hashes() if has_refs else {})

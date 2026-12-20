@@ -497,6 +497,89 @@ class RecoveryTest(unittest.TestCase):
         with self.cache.transaction() as db:
             self.assertEqual(db.execute("SELECT frequency FROM assets WHERE id=?", (aid,)).fetchone()[0], 1.0)
 
+    def test_fixed_style_switch_queue_lowering_preserves_canvas_and_lazy_edges(self):
+        lower = importlib.import_module("_integrated_nas_test.style_prompt").lower_style_switches
+        graph = {
+            "a": {"class_type": "AnimaStylePreset", "inputs": {"reference1": ["x",0], "reference2": ["y",0]}},
+            "b": {"class_type": "AnimaStylePreset", "inputs": {"reference1": ["y",0]}},
+            "x": {"class_type": "LoadImage", "inputs": {}},
+            "y": {"class_type": "LoadImage", "inputs": {}},
+            "switch": {"class_type": "AnimaStylePresetSwitch", "inputs": {
+                "choice": '["絵師3","Danbooru Direct","絵師1"]', "style_strength": .8,
+                "use_style2": False, "Artist3": ["a",0], "Artist1": ["b",0], "Danbooru": ["x",0]}},
+            "m": {"class_type": "ModalGenerate", "inputs": {"style_plan": ["switch",3],
+                "style": ["switch",0], "style_2": ["switch",1], "style_strength": ["switch",2],
+                "batch_size": 4, "character": ["y",0]}},
+            "other": {"class_type": "PreviewImage", "inputs": {"images": ["switch",0]}},
+        }
+        body = {"prompt": graph, "extra_data": {"extra_pnginfo": {"workflow": "original"}}}
+        before = copy.deepcopy(body)
+        out = lower(body)
+        self.assertEqual(body, before)
+        self.assertEqual(out["extra_data"], body["extra_data"])
+        inputs = out["prompt"]["m"]["inputs"]
+        self.assertEqual(json.loads(inputs["style_selection"]), ["style_preset_4","style_preset_1","style_preset_2"])
+        self.assertEqual(inputs["style_strength"], .8)
+        self.assertFalse(inputs["style_use_second"])
+        self.assertEqual(inputs["character"], ["y",0])
+        self.assertNotIn("style_plan", inputs)
+        self.assertNotIn("style", inputs)
+        clone = out["prompt"][inputs["style_preset_4"][0]]
+        self.assertEqual(clone["inputs"], {"reference1":["x",0]})
+        self.assertEqual(out["prompt"][inputs["style_preset_1"][0]]["inputs"], {"reference1":["x",0]})
+        self.assertEqual(inputs["style_preset_2"], ["b",0])
+        self.assertEqual(out["prompt"]["other"], graph["other"])
+        self.assertEqual(out["prompt"]["a"], graph["a"])
+        # Scalar choice keeps fixed typed plan and legacy initial noise.
+        graph["switch"]["inputs"]["choice"] = "絵師3"
+        self.assertEqual(lower(body), body)
+        # A linked choice is handled by the typed runtime fallback.
+        graph["switch"]["inputs"]["choice"] = ["x",0]
+        self.assertEqual(lower(body), body)
+
+    def test_fixed_style_plan_and_lowered_lazy_budget(self):
+        comfy = types.ModuleType("comfy")
+        comfy.__path__ = []
+        comfy.samplers = types.ModuleType("comfy.samplers")
+        comfy.utils = types.ModuleType("comfy.utils")
+        execution = types.ModuleType("comfy_execution")
+        execution.__path__ = []
+        execution.utils = types.ModuleType("comfy_execution.utils")
+        execution.utils.get_executing_context = lambda: None
+        with patch.dict(sys.modules, {"comfy": comfy, "comfy.samplers": comfy.samplers,
+                                      "comfy.utils": comfy.utils, "comfy_execution": execution,
+                                      "comfy_execution.utils": execution.utils,
+                                      "torch": types.ModuleType("torch"),
+                                      "folder_paths": types.ModuleType("folder_paths")}):
+            module = importlib.import_module("_integrated_nas_test.integrated_node")
+            n = module.ModalGenerate()
+            img = np.zeros((1,8,8,3),dtype=np.float32)
+            plan = {"cycle":False,"strength":.8,"groups":[("Artist1",(img,None))]}
+            connected = {"style_plan":["switch",3], "style":["switch",0],
+                         "style_2":["switch",1], "style_strength":["switch",2]}
+            prompt = [types.SimpleNamespace(get_node=lambda _: {"inputs": connected})]
+            base = dict(snapref_enabled=[True],init_enabled=[False],unique_id=["m"],dynprompt=prompt)
+            self.assertEqual(n.check_lazy_status(**base), ["style_plan"])
+            self.assertEqual(n.check_lazy_status(**base,style_plan=[plan]), [])
+            self.assertEqual(module.unpack_style_plan([plan])[:3], (False,.8,["style_preset_2"]))
+            # Four two-picture styles plus 2 Chara refs: only first 3 Style
+            # sources evaluated, fourth remains lazy (and warning is emitted).
+            keys = ["style_preset_2","style_preset_3","style_preset_4","style_preset_5"]
+            connected = {k:["source",0] for k in keys}
+            args = dict(batch_size=[4],style_selection=[json.dumps(keys)],style_strength=[1.0],
+                        character_strength=[1.0],character=[img],character_2=[img],style_use_second=[True])
+            self.assertEqual(n.check_lazy_status(**base,**args), [keys[0]])
+            for key in keys[:3]:
+                args[key] = [(img,img)]
+            self.assertEqual(n.check_lazy_status(**base,**args), [])
+            # A larger selection than batch size only evaluates the first row.
+            args["batch_size"] = [1]
+            for key in keys[:3]:
+                del args[key]
+            self.assertEqual(n.check_lazy_status(**base,**args), [keys[0]])
+            args[keys[0]] = [(img,img)]
+            self.assertEqual(n.check_lazy_status(**base,**args), [])
+
     def test_style_factory_preflight_rejects_incompatible_upstream(self):
         (self.root / "mix.py").write_text("def make_engine(core, rules, attention): pass\n")
         rules = self.root / "mix_rules.py"

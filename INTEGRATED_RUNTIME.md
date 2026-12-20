@@ -52,33 +52,46 @@ A redacted graph inspection can establish wiring, but cannot recreate omitted wi
 
 ## Style cycling inside one true batch (Issue #6)
 
-Connect each companion **Style Reference Set** output (ANIMA_STYLE_REF) directly to
-Modal Generate's numbered `style_preset_1`, `style_preset_2`, etc. inputs. A spare
-socket is added when the last socket is connected. Click **Style 循環を選択** and
-select the presets in the desired order, then Apply. The selection is saved in
-the workflow; an empty selection leaves the existing `style` / `style_2`
-inputs and sampling behavior unchanged. SnapRef OFF ignores the selection.
+Keep the existing companion Style Reference Sets wired to **Style Preset
+Switch**. Connect its new **Style Plan** output to Modal Generate's
+`style_plan` input once. Existing Chara A/B routing remains unchanged.
+There is no bank of preset sockets or separate selector on Modal Generate.
 
-With batch size 4 and selected A, B, C, the output rows use A, B, C, A.
-The first three rows share identical initial noise derived from the normal
-seed; the fourth uses a new deterministic pseudorandom 64-bit seed. Each wrap
-starts a new seed. Settings records the resolved order and every cycle seed.
-Stochastic samplers may inject additional noise during sampling; this does
-not promise identical noise at every denoising step.
+The existing Switch **choice** combo is the sole source of selection. A normal
+scalar selection keeps the existing single-style path and noise behavior.
+Choose **複数選択…**, click the connected preset titles in the desired order,
+and Apply. The same combo persists the ordered list. Switch selection, Style2
+and strength as usual without changing wires. The original three outputs keep
+their indexes and work for single-style local workflows; multiple choices
+require the new Style Plan connection (legacy IMAGE outputs are blocked rather
+than silently picking one style).
+
+For the standard Queue, the Bridge lowers a direct Switch-to-Modal link with
+a literal ordered selection into internal lazy preset edges before prompt
+validation. Neither the canvas nor its saved workflow is rewritten. Only the
+required selected presets are evaluated, bounded by Batch Size and by actual
+remaining Chara/Style reference budget. A known Style Reference Set's unused
+reference2 edge is omitted when Style2 is literally OFF. Indirect links or
+programmatically linked choice values can instead use the typed evaluated plan;
+in that fallback, selected references may be evaluated locally before trimming
+but only the retained references are transferred to Modal.
+
+With batch size 4 and selected A, B, C, output rows use A, B, C, A.
+The first three share initial noise derived from the normal seed; the fourth
+uses a new deterministic pseudorandom seed. Each wrap starts a new seed.
+Settings records resolved order and every cycle seed. Stochastic samplers
+may inject additional noise during sampling.
 
 Eight is the number of actual SnapRef **input references**, not output images.
-Shared character references have priority; at least one style reference is
-reserved. References are admitted in selected style order, reference1 before
-reference2. If a pair only partly fits, keep reference1. Unused trailing styles
-are not evaluated or transferred; the remaining styles are cycled. The node
-reports a warning in the UI and NAS log and records it in the request. Styles
-beyond the current batch size are not evaluated. Batch size itself is unchanged.
+Shared Chara references have priority (at least one style reference reserved).
+Admit selected styles in click order, reference1 before reference2. If a pair
+only partly fits, keep reference1. Drop trailing styles, warn and cycle the
+retained styles. Batch size itself is unchanged.
 
-The GPU reuses SnapRef's existing Mix engine and attention implementation,
+The GPU still reuses SnapRef's existing Mix engine and attention implementation
 with a Bridge-owned, per-job row-class policy; no upstream files are modified.
-The reference groups are not mixed across batch rows. A single Modal job
-calls the sampler once on the full latent batch; Init repeat must be 0 or
-equal to Batch Size. An incompatible local SnapRef factory or unknown CFG
-layout is an explicit error rather than silent cross-style contamination.
-Actual GPU memory and speed must be validated on the installed runtime.
-Redeploy from Modal Setup after installing this Bridge revision.
+A single Modal job calls the sampler once on the full latent batch; Init repeat
+must be 0 or equal to Batch Size. An incompatible SnapRef factory or unknown
+CFG layout is an explicit error. Actual GPU memory and speed must be validated
+on the installed runtime. Install the corresponding Danbooru companion revision
+and redeploy from Modal Setup if the worker runtime version changed.

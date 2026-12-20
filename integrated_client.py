@@ -117,6 +117,28 @@ def check_integrated_runtime(cfg, modal_sdk=None):
                                     "worker_timeout_sec")}
 
 
+def select_gpu_tier(tier, deployed_tiers, batch_size):
+    """Integrated image generation Auto: select an already-deployed worker.
+
+    Fixed tiers are authoritative. Do not invent a new GPU or submit a
+    second job if the requested GPU is unavailable.
+    """
+    if tier in ("cheap", "primary", "top"):
+        return tier
+    if tier != "auto":
+        raise RuntimeError("Select Auto, Cheap, Primary or Top in Modal Setup")
+    if type(batch_size) is not int or batch_size < 1:
+        raise ValueError("Invalid integrated batch size")
+    wanted = {"L4"} if batch_size == 1 else {"A10", "A10G"}
+    for candidate in ("cheap", "primary", "top"):
+        name = str(deployed_tiers.get(candidate, "")).strip().upper()
+        if name in wanted:
+            return candidate
+    label = "L4" if batch_size == 1 else "A10/A10G"
+    raise RuntimeError(f"Auto requires a deployed {label} tier; choose a fixed GPU "
+                       "or configure that tier in Modal Setup and deploy")
+
+
 class Client:
     def __init__(self, cfg=None, recovery=False):
         import modal
@@ -133,8 +155,8 @@ class Client:
             modal_volume.apply_token(self.cfg)
             self.control = modal.Function.from_name(app, "integrated_control")
         tier = self.cfg.get("gpu_tier")
-        if not recovery and tier not in ("cheap", "primary", "top"):
-            raise RuntimeError("Select Cheap, Primary or Top in Modal Setup")
+        if not recovery and tier not in ("auto", "cheap", "primary", "top"):
+            raise RuntimeError("Select Auto, Cheap, Primary or Top in Modal Setup")
         if not recovery and self.cfg.get("use_sage_attention"):
             raise RuntimeError("Pure runtime does not install SageAttention; disable that setting")
         self.tier = tier
@@ -282,7 +304,10 @@ class Client:
                  "nas_asset_hits": len(encoded) - len(refresh_ids) if refresh_ids is not None else None,
                  "nas_asset_misses": len(refresh_ids) if refresh_ids is not None else None}
         request["runtime_version"] = self.health["runtime_id"]
-        request["gpu_tier"] = self.tier
+        selected_tier = select_gpu_tier(self.tier, self.health.get("tiers", {}), request["sampling"]["batch_size"])
+        request["gpu_tier"] = selected_tier
+        print(f"[modal_bridge] Integrated GPU routing: {self.tier} -> {selected_tier} "
+              f"({self.health.get('tiers', {}).get(selected_tier, '?')}; batch {request['sampling']['batch_size']})", flush=True)
         dg, jid = request_digest(request), request["job_id"]
         identity = dict(job_id=jid, digest=dg)
         self.cache.reserve(request, encoded, history,
@@ -391,7 +416,7 @@ class Client:
                     report("fetching")
                     meta = job.get("result") or {}
                     result = self._receive(jid, dg, job)
-                    trace.update(job_id=jid, gpu=meta.get("gpu"), tier=self.tier,
+                    trace.update(job_id=jid, gpu=meta.get("gpu"), tier=selected_tier,
                                  receive_s=time.monotonic() - started_at,
                                  output_payload_bytes=(meta.get("manifest") or {}).get("byte_length"),
                                  worker_entered_at=meta.get("worker_entered_at"),

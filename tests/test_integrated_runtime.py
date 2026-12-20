@@ -449,6 +449,48 @@ class RecoveryTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "identity inconsistent"):
             self.client.verify_runtime_health(cfg, dict(health, runtime_id="0"*64))
 
+    def test_integrated_auto_gpu_policy_and_fixed_override(self):
+        select = self.client.select_gpu_tier
+        tiers = {"cheap": "L4", "primary": "A10G", "top": "L4"}
+        self.assertEqual(select("auto", tiers, 1), "cheap")
+        for n in (2, 3, 4, 8):
+            self.assertEqual(select("auto", tiers, n), "primary")
+        self.assertEqual(select("cheap", tiers, 4), "cheap")
+        self.assertEqual(select("primary", tiers, 1), "primary")
+        self.assertEqual(select("top", tiers, 4), "top")
+        self.assertEqual(select("auto", {"top": "L4", "cheap": "A10"}, 1), "top")
+        self.assertEqual(select("auto", {"top": "L4", "cheap": "A10"}, 4), "cheap")
+        with self.assertRaisesRegex(RuntimeError, "deployed A10"):
+            select("auto", {"cheap": "L4", "primary": "H100"}, 4)
+        with self.assertRaises(ValueError):
+            select("auto", tiers, 0)
+
+    def test_integrated_auto_applied_to_request_before_local_reserve(self):
+        test = self
+        seen = []
+        class FakeClient(self.client.Client):
+            def __init__(self):
+                self.cfg = {}
+                self.tier = "auto"
+                self.health = {"runtime_id": test.r["runtime_version"],
+                               "tiers": {"cheap": "L4", "primary": "A10G", "top": "L4"}}
+                self.remote_identity = test.remote
+                self.cache = types.SimpleNamespace(reserve=self.reserve)
+            def reserve(self, req, *args, **kwargs):
+                seen.append(dict(req))
+                raise RuntimeError("stop before remote")
+        mm = types.ModuleType("comfy.model_management")
+        mm.throw_exception_if_processing_interrupted = lambda: None
+        mm.InterruptProcessingException = type("InterruptProcessingException", (Exception,), {})
+        with patch.dict(sys.modules, {"comfy.model_management": mm}):
+            for batch, expected in ((1, "cheap"), (4, "primary")):
+                r = request()
+                r["sampling"]["batch_size"] = batch
+                with self.assertRaisesRegex(RuntimeError, "stop before remote"):
+                    FakeClient().generate(r, {})
+                self.assertEqual(seen[-1]["gpu_tier"], expected)
+                self.assertEqual(seen[-1]["sampling"]["batch_size"], batch)
+
     def test_normal_client_defers_runtime_check_to_reserve(self):
         cfg = dict(modal_app_name="mock", modal_volume_name="models",
                    cheap_gpu="L4", default_gpu="A100", top_gpu="H100",

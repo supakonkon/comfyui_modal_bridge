@@ -14,6 +14,14 @@ Modal Deploy is required. Defaults:
   choice fallbacks where available. Literal text can be appended. For cycling
   styles the resolved request on the NAS provides the actual retained style
   sequence. Unknown names fall back to Chara/Style rather than guessing.
+  Optional Init identity: `{init_sha\6} - {chara} - {style}` uses the first six
+  hex digits of the existing resolved `assets.init_image.id` (SHA-256 of the
+  canonical input tensor, not the source file or compressed transport bytes).
+  `{init_sha}` expands all 64 digits; `{init_sha\N}` supports 1–64 digits.
+  The same Init image ID applies to the entire batch, including style cycling.
+  Disabled Init becomes `NoInit`; unavailable/invalid identity becomes
+  `InitUnknown`. The default prefix is unchanged. Short prefixes are for
+  display/grouping, not guaranteed-unique keys.
 - `format=webp_lossless`: one still WebP per batch image, preserving the native
   ComfyUI prompt and workflow EXIF convention. PNG is also available.
 

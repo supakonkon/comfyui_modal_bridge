@@ -157,9 +157,20 @@ def style_names(p, generation, request, count):
     return [name or "Style"] * count
 
 
+def init_asset_id(request):
+    """Reuse the actual logical tensor ID; None = unknown, "" = disabled."""
+    enabled = request.get("init", {}).get("enabled")
+    if enabled is False:
+        return ""
+    if enabled is not True:
+        return None
+    aid = request.get("assets", {}).get("init_image", {}).get("id")
+    return aid if isinstance(aid, str) and re.fullmatch(r"[0-9a-f]{64}", aid) else None
+
+
 def resolved_names(prompt, save_id, count, read_settings, prompt_id):
     """Only name a direct ModalGenerate image batch; never guess after a reorder."""
-    fallback = [("Chara", "Style")] * count
+    fallback = [("Chara", "Style", None)] * count
     gen = link(prompt, inputs(prompt, str(save_id)).get("images"))
     if kind(prompt, gen) != "ModalGenerate":
         return fallback
@@ -170,16 +181,33 @@ def resolved_names(prompt, save_id, count, read_settings, prompt_id):
         shape = settings.get("result_shape")
         if shape and int(shape[0]) != count:
             return fallback
+        aid = init_asset_id(request)
+        fallback = [("Chara", "Style", aid)] * count
         chara = chara_name(prompt, gen, request)
-        return [(chara, n) for n in style_names(prompt, gen, request, count)]
+        return [(chara, n, aid) for n in style_names(prompt, gen, request, count)]
     except Exception as exc:
         # A naming lookup must never lose an already paid-for image.
         print("[Modal Bridge] output naming fallback:", type(exc).__name__, flush=True)
         return fallback
 
 
-def clean_filename(template, chara, style):
-    name = template.replace("{chara}", chara).replace("{style}", style)
+# Expand tokens before path sanitization (the modifier contains a backslash).
+# One pass avoids interpreting token-like text from preset titles.
+FILENAME_TOKEN = re.compile(r"\{(chara|style|init_sha)(?:\\([1-9]|[1-5][0-9]|6[0-4]))?\}")
+
+
+def clean_filename(template, chara, style, aid=None):
+    def expand(match):
+        token, length = match.groups()
+        if token == "chara" or token == "style":
+            return match[0] if length else (chara if token == "chara" else style)
+        if aid == "":
+            return "NoInit"
+        if not isinstance(aid, str) or not re.fullmatch(r"[0-9a-f]{64}", aid):
+            return "InitUnknown"
+        return aid[:int(length)] if length else aid
+
+    name = FILENAME_TOKEN.sub(expand, template)
     # Windows/SMB-safe leaf only, including strings provided via preset titles.
     name = re.sub(r'[<>:"/\\|?*%\x00-\x1f]', "_", name).strip(" .")
     if not name or name in (".", ".."):
@@ -240,7 +268,8 @@ class ModalSaveImage:
     def INPUT_TYPES(cls):
         return {"required": {
             "images": ("IMAGE",),
-            "filename_prefix": ("STRING", {"default": "{chara} - {style}"}),
+            "filename_prefix": ("STRING", {"default": "{chara} - {style}",
+                                           "tooltip": r"{chara}, {style}, {init_sha} or {init_sha\6} (1–64 hex digits)"}),
             "format": (["webp_lossless", "png"], {"default": "webp_lossless"}),
             "date_folder": ("BOOLEAN", {"default": True}),
         }, "hidden": {"prompt": "PROMPT", "extra_pnginfo": "EXTRA_PNGINFO", "unique_id": "UNIQUE_ID"}}
@@ -267,10 +296,10 @@ class ModalSaveImage:
         png, exif = metadata(prompt, extra_pnginfo, args.disable_metadata)
         fmt = "webp" if format == "webp_lossless" else "png"
         results = []
-        for tensor, (chara, style) in zip(images, labels):
+        for tensor, (chara, style, aid) in zip(images, labels):
             pixels = np.clip(255.0 * tensor.cpu().numpy(), 0, 255).astype(np.uint8)
             image = Image.fromarray(pixels)
-            leaf = clean_filename(filename_prefix, chara, style)
+            leaf = clean_filename(filename_prefix, chara, style, aid)
             prefix = day + "/" + leaf if date_folder else leaf
             directory, leaf, counter, subfolder, _ = folder_paths.get_save_image_path(
                 prefix, output, image.width, image.height)

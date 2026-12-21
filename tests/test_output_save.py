@@ -31,15 +31,19 @@ def test_names_follow_actual_retained_style_order_and_two_chars():
     # Style 2 was dropped by the actual reference budget. Do not label from
     # the original list, and do not name all four files with the first style.
     settings = {"request": {"snapref": {"enabled": True, "style_strength": 1, "two_characters": True},
+                            "init": {"enabled": True}, "assets": {"init_image": {"id": "a1b2c3" + "d" * 58}},
                             "style_batch": {"styles": [{"slot": "style_preset_4"}, {"slot": "style_preset_2"}]}},
                 "result_shape": [4, 4, 4, 3]}
     def read(jid):
         assert jid == hashlib.sha256(b"prompt:g").hexdigest()
         return json.dumps(settings)
-    assert resolved_names(p, "save", 4, read, "prompt") == [
-        ("霊夢 + 魔理沙", "Painter C"), ("霊夢 + 魔理沙", "Painter A"),
-        ("霊夢 + 魔理沙", "Painter C"), ("霊夢 + 魔理沙", "Painter A")]
-    assert resolved_names(p, "save", 3, read, "prompt") == [("Chara", "Style")] * 3
+    aid = settings["request"]["assets"]["init_image"]["id"]
+    labels = resolved_names(p, "save", 4, read, "prompt")
+    assert labels == [
+        ("霊夢 + 魔理沙", "Painter C", aid), ("霊夢 + 魔理沙", "Painter A", aid),
+        ("霊夢 + 魔理沙", "Painter C", aid), ("霊夢 + 魔理沙", "Painter A", aid)]
+    assert clean_filename(r"{init_sha\6} - {chara} - {style}", *labels[0]) == "a1b2c3 - 霊夢 + 魔理沙 - Painter C"
+    assert resolved_names(p, "save", 3, read, "prompt") == [("Chara", "Style", None)] * 3
 
 
 def test_single_style_fixed_plan_and_no_style():
@@ -47,10 +51,11 @@ def test_single_style_fixed_plan_and_no_style():
          "g": node("ModalGenerate", {"style_plan": ["s", 3]}),
          "s": node("AnimaStylePresetSwitch", {"choice": "絵師1", "Artist1": ["a", 0]}),
          "a": node("AnimaStylePreset", {}, "Artist A")}
-    settings = {"request": {"snapref": {"enabled": True, "style_strength": 1}}, "result_shape": [1, 8, 8, 3]}
-    assert resolved_names(p, "save", 1, lambda _: json.dumps(settings), "p") == [("Chara", "Artist A")]
+    settings = {"request": {"snapref": {"enabled": True, "style_strength": 1}, "init": {"enabled": False}},
+                "result_shape": [1, 8, 8, 3]}
+    assert resolved_names(p, "save", 1, lambda _: json.dumps(settings), "p") == [("Chara", "Artist A", "")]
     settings["request"]["snapref"]["style_strength"] = 0
-    assert resolved_names(p, "save", 1, lambda _: json.dumps(settings), "p") == [("Chara", "NoStyle")]
+    assert resolved_names(p, "save", 1, lambda _: json.dumps(settings), "p") == [("Chara", "NoStyle", "")]
 
 
 def test_lossless_stills_keep_pixels_and_native_metadata_without_overwrite(tmp_path):
@@ -87,3 +92,28 @@ def test_smb_safe_leaf_and_metadata_opt_out():
     assert clean_filename("CON", "", "") == "_CON"
     _, exif = metadata({"a": "b"}, {"workflow": {"x": "y"}}, True)
     assert not exif
+
+
+def test_init_filename_tokens_and_backwards_compatibility():
+    aid = "abc12345" + "f" * 56
+    assert clean_filename(r"{init_sha\6} - {chara} - {style}", "Alice", "Style", aid) == "abc123 - Alice - Style"
+    assert clean_filename(r"{init_sha\8}", "", "", aid) == "abc12345"
+    assert clean_filename(r"{init_sha\64}", "", "", aid) == aid
+    assert clean_filename("{init_sha}", "", "", aid) == aid
+    assert clean_filename(r"{init_sha\6} - {chara}", "Alice", "", "") == "NoInit - Alice"
+    assert clean_filename(r"{init_sha\6} - {chara}", "Alice", "", None) == "InitUnknown - Alice"
+    assert clean_filename(r"{init_sha\6}", "", "", "not-a-sha") == "InitUnknown"
+    assert clean_filename("{chara} - {style}", "Alice", "Painter", aid) == "Alice - Painter"
+    assert clean_filename("{chara} - {style}", "{style}", "Painter", aid) == "{style} - Painter"
+
+
+def test_init_identity_uses_image_asset_not_mask_or_job_hash():
+    p = {"save": node("ModalSaveImage", {"images": ["g", 0]}), "g": node("ModalGenerate", {})}
+    settings = {"request": {"init": {"enabled": True},
+                            "assets": {"init_image": {"id": "1" * 64}, "init_mask": {"id": "2" * 64}}},
+                "result_shape": [1, 8, 8, 3]}
+    assert resolved_names(p, "save", 1, lambda _: json.dumps(settings), "p")[0][2] == "1" * 64
+    settings["request"]["assets"].pop("init_image")
+    assert resolved_names(p, "save", 1, lambda _: json.dumps(settings), "p")[0][2] is None
+    settings["request"]["init"]["enabled"] = False
+    assert resolved_names(p, "save", 1, lambda _: json.dumps(settings), "p")[0][2] == ""

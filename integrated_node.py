@@ -299,17 +299,17 @@ class ModalGenerate:
             raise RuntimeError("Modal Generate requires the standard ComfyUI Queue")
         node_id = str(_one(unique_id, "unique_id"))
         job_id = hashlib.sha256((str(ctx.prompt_id) + ":" + node_id).encode()).hexdigest()
-        # Native percentage represents whole-node phase progress; the separate
-        # GPU step label receives only actual remote sampler counts.
-        bar = comfy.utils.ProgressBar(100, node_id=node_id)
-        last_value = 0
+        # ComfyUI's native bar receives only an observed sampler numerator
+        # and denominator. The phase text is delivered separately.
+        bar = comfy.utils.ProgressBar(1, node_id=node_id)
+        last_value = None
         progress_ui_error = False
 
         def progress(stage, detail=None):
             nonlocal last_value, progress_ui_error
             value = queue_progress(last_value, stage, detail)
             if value != last_value:
-                bar.update_absolute(value, 100)
+                bar.update_absolute(*value)
                 last_value = value
             try:
                 from comfy_execution.progress import get_progress_state

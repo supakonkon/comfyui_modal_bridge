@@ -20,28 +20,16 @@ _PREP_LOCK = threading.Lock()
 _TERMINAL = {"failed", "cancelled"}
 
 
-# Native Queue progress covers the entire node, not just KSampler.
-# The phase milestones are indicative; the GPU step readout is exact.
+# The native node progress is a sampler count, never a phase estimate.
 def queue_progress(previous, stage, detail=None):
-    if stage in ("failed", "cancelled"):
+    if stage != "running" or not isinstance(detail, dict) or detail.get("stage") != "sampling":
         return previous
-    value = {"preparing": 5, "submitting": 10, "prepared": 10, "queued": 10,
-             "running": 15, "completed": 95, "fetching": 98,
-             "received": 100}.get(stage, previous)
-    if stage == "running" and isinstance(detail, dict):
-        phase = detail.get("stage")
-        if phase in ("bootstrap", "unet", "clip", "vae", "snapref", "conditioning", "init_encode"):
-            value = 20
-        elif isinstance(phase, str) and phase.startswith("lora_"):
-            value = 20
-        elif phase == "sampling":
-            value = 25
-            step, total = detail.get("step"), detail.get("total")
-            if type(step) is int and type(total) is int and total > 0 and 0 <= step <= total:
-                value += 65 * step // total
-        elif phase in ("decode", "result_encode", "persisting"):
-            value = 90
-    return max(previous, value)
+    step, total = detail.get("step"), detail.get("total")
+    if type(step) is not int or type(total) is not int or not 0 <= step <= total or total <= 0:
+        return previous
+    if previous is not None and (total != previous[1] or step < previous[0]):
+        return previous
+    return step, total
 
 
 def _code_id():
@@ -402,19 +390,25 @@ class Client:
                     deadline = time.monotonic() + timeout
                 if state == "queued":
                     deadline = None
-                if state != last_state:
+                changed = state != last_state
+                if changed:
                     self.cache.status(jid, dg, state)
-                    report(state)
                     last_state = state
                 detail = job.get("progress")
-                if state == "running" and isinstance(detail, dict) and detail != last_progress:
+                if state == "running" and isinstance(detail, dict):
+                    # Forward every successful status observation, including an
+                    # unchanged count: reconnects can recover the current Step.
+                    # Do not issue another remote call or count heartbeats as steps.
                     report("running", detail)
-                    last_progress = detail
-                    progress_updates += 1
-                    if detail.get("stage") in ("sampling", "decode", "result_encode", "persisting"):
-                        step, total = detail.get("step"), detail.get("total")
-                        if type(step) is int and type(total) is int and 0 <= step <= total and total > 0:
-                            last_sampling_progress = {"step": step, "total": total}
+                    if detail != last_progress:
+                        last_progress = detail
+                        progress_updates += 1
+                        if detail.get("stage") in ("sampling", "decode", "result_encode", "persisting"):
+                            step, total = detail.get("step"), detail.get("total")
+                            if type(step) is int and type(total) is int and 0 <= step <= total and total > 0:
+                                last_sampling_progress = {"step": step, "total": total}
+                elif changed or state not in _TERMINAL:
+                    report(state)
                 if (state in ("queued", "running", "completed", "received")
                         or job.get("call_id")) and not seen_accept:
                     if accepted:

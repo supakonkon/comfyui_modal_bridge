@@ -770,32 +770,26 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(settings["result_shape"], [1, 8, 8, 3])
         self.assertEqual(settings["execution"], execution)
 
-    def test_native_queue_progress_survives_missing_or_late_sampler_telemetry(self):
+    def test_native_queue_progress_uses_only_observed_sampler_counts(self):
         progress = self.client.queue_progress
-        value = progress(0, "preparing")
-        self.assertGreater(value, 0)
-        for stage in ("submitting", "queued", "running"):
-            next_value = progress(value, stage)
-            self.assertGreaterEqual(next_value, value)
-            self.assertLess(next_value, 100)
-            value = next_value
-        self.assertGreater(value, 0)
-        self.assertEqual(progress(progress(value, "fetching"), "received"), 100)
+        value = None
+        for stage in ("preparing", "submitting", "queued", "running", "fetching", "received"):
+            self.assertIsNone(progress(value, stage))
         first = progress(value, "running", {"stage": "sampling", "step": 1, "total": 30})
+        self.assertEqual(first, (1, 30))
         middle = progress(first, "running", {"stage": "sampling", "step": 15, "total": 30})
-        self.assertGreater(middle, first)
-        self.assertEqual(progress(middle, "running", {"stage": "sampling", "step": 2, "total": 30}), middle)
-        self.assertEqual(progress(middle, "running", {"stage": "sampling", "step": -1, "total": 30}), middle)
+        self.assertEqual(middle, (15, 30))
+        for step, total in ((2, 30), (-1, 30), (12, 20), (31, 30), (True, 30)):
+            self.assertEqual(progress(middle, "running", {"stage": "sampling", "step": step, "total": total}), middle)
         self.assertEqual(progress(middle, "failed"), middle)
         sampled = progress(middle, "running", {"stage": "sampling", "step": 30, "total": 30})
-        self.assertGreater(sampled, middle)
-        self.assertLess(sampled, 100)
-        self.assertLess(progress(sampled, "fetching"), 100)
-        self.assertEqual(progress(progress(sampled, "fetching"), "received"), 100)
+        self.assertEqual(sampled, (30, 30))
+        self.assertEqual(progress(sampled, "fetching"), sampled)
 
     def test_same_running_state_forwards_actual_steps_without_extra_status_calls(self):
         test = self
         snapshots = iter([
+            {"status": "running", "progress": {"stage": "sampling", "step": 1, "total": 8}},
             {"status": "running", "progress": {"stage": "sampling", "step": 1, "total": 8}},
             {"status": "running", "progress": {"stage": "sampling", "step": 5, "total": 8}},
             {"status": "completed", "result": {"job_id": self.jid, "request_digest": self.dg,
@@ -832,8 +826,8 @@ class RecoveryTest(unittest.TestCase):
             with patch.object(self.client.time, "sleep"):
                 result = FakeClient().generate(self.r, {}, progress=lambda stage, detail: reports.append((stage, detail)))
         self.assertEqual(result.tobytes(), self.arr.tobytes())
-        self.assertEqual([d["step"] for _, d in reports if d], [1, 5])
-        self.assertEqual(actions, ["reserve", "submit", "status", "status", "status", "ack"])
+        self.assertEqual([d["step"] for _, d in reports if d], [1, 1, 5])
+        self.assertEqual(actions, ["reserve", "submit", "status", "status", "status", "status", "ack"])
         execution = json.loads(self.cache.settings(self.jid))["execution"]
         self.assertEqual(execution["setup_timings_s"], {"begin_compute": 1.0, "bootstrap": 9.0})
         self.assertIs(execution["cold_runtime"], True)

@@ -84,9 +84,16 @@ may inject additional noise during sampling.
 
 Eight is the number of actual SnapRef **input references**, not output images.
 Shared Chara references have priority (at least one style reference reserved).
-Admit selected styles in click order, reference1 before reference2. If a pair
-only partly fits, keep reference1. Drop trailing styles, warn and cycle the
-retained styles. Batch size itself is unchanged.
+Reserve reference1 for each selected active Style in click order before using
+remaining slots for optional reference2, also in click order. With two shared
+Chara pictures and four two-picture Styles, retain all four Styles with
+reference counts 2, 2, 1, 1 instead of dropping the fourth Style. Drop trailing
+Styles only if primary references alone exceed the shared budget; warn with
+counts of omitted Chara pictures, Style2 pictures and whole Styles. Batch size
+itself is unchanged. The NAS logs the integrated style plan (job ID, selected
+and active slots, retained references, batch size and seed cycle count); the
+durable request receipt remains the source of truth for actual submitted
+references.
 
 The GPU still reuses SnapRef's existing Mix engine and attention implementation
 with a Bridge-owned, per-job row-class policy; no upstream files are modified.

@@ -1,6 +1,7 @@
 """Standard ComfyUI Queue entry point for fixed remote image generation."""
 from __future__ import annotations
 import hashlib
+import json
 import time
 
 import folder_paths
@@ -122,9 +123,9 @@ class StyleInputs(dict):
 
 
 def build_style_batch(values, selected, presets, batch_size, seed, character_strength, use_second=True):
-    """Trim references in deterministic order before encoding/transferring assets."""
+    """Reserve a first picture per active style before spending spare reference slots."""
     selected = selected[:batch_size]
-    # Keep at least one Style picture if there are unusually many Chara pictures.
+    # Keep shared Chara priority and at least one Style picture, as before.
     budget = STYLE_LIMIT - 1
     total = 0
     for name in ("character", "character_2"):
@@ -140,35 +141,47 @@ def build_style_batch(values, selected, presets, batch_size, seed, character_str
         else:
             values.pop(name, None)
     used = STYLE_LIMIT - 1 - budget
-    styles, skipped = [], []
-    for slot in selected:
-        if used >= STYLE_LIMIT and (presets.get(slot) is None or all(v is None for v in presets[slot])):
-            skipped.append(slot)
-            continue
+    omitted_chara = total - used
+    # The lazy dependency planner and this allocator use the same active
+    # prefix. Only drop entire styles if even their primary pictures cannot fit.
+    retained = selected[:STYLE_LIMIT - used]
+    styles, secondary = [], []
+
+    def add_picture(style, image):
+        nonlocal used
+        used += 1
+        key = f"style_batch_{used}"
+        values[key] = image
+        style["refs"].append(key)
+
+    for slot in retained:
         pair = _one(presets.get(slot), slot)
         if not isinstance(pair, (list, tuple)) or len(pair) != 2 or pair[0] is None:
             raise ValueError("Expected a Style Reference Set: " + slot)
-        refs = []
         for image in pair if use_second else pair[:1]:
-            if image is None:
-                continue
-            if len(image.shape) != 4 or image.shape[0] != 1 or image.shape[-1] != 3:
+            if image is not None and (len(image.shape) != 4 or image.shape[0] != 1 or image.shape[-1] != 3):
                 raise ValueError("Style Reference Set requires single RGB images: " + slot)
-            total += 1
-            if used >= STYLE_LIMIT:
-                continue
-            used += 1
-            key = f"style_batch_{used}"
-            values[key] = image
-            refs.append(key)
-        if refs:
-            styles.append({"slot": slot, "refs": refs})
+        style = {"slot": slot, "refs": []}
+        add_picture(style, pair[0])
+        styles.append(style)
+        if use_second and pair[1] is not None:
+            secondary.append((style, pair[1]))
     if not styles:
         raise ValueError("No usable selected Style reference")
+
+    # Optional reference2 can never crowd out another style's reference1.
+    # Spend remaining slots in selection order, without changing row order.
+    extras = secondary[:STYLE_LIMIT - used]
+    for style, image in extras:
+        add_picture(style, image)
+    omitted_second = len(secondary) - len(extras)
+    omitted_styles = selected[len(retained):]
     warning = ""
-    if total > used or skipped:
+    if omitted_chara or omitted_second or omitted_styles:
         warning = (f"SnapRef reference limit: retained {used}/{STYLE_LIMIT} pictures, "
-                   f"{len(styles)} of {len(selected)} styles; trailing references omitted.")
+                   f"{len(styles)} of {len(selected)} styles; "
+                   f"omitted Chara pictures={omitted_chara}, Style2 pictures={omitted_second}, "
+                   f"whole styles={len(omitted_styles)}.")
     return {"styles": styles, "cycle_seeds": cycle_seeds(seed, batch_size, len(styles)),
             "warning": warning}
 
@@ -278,10 +291,9 @@ class ModalGenerate:
                 if image is not None:
                     char_count += int(image.shape[0])
         budget = STYLE_LIMIT - min(STYLE_LIMIT - 1, char_count)
-        use_second = _one(kwargs["style_use_second"], "Style2") if kwargs.get("style_use_second") is not None else True
-        for slot in active:
-            if budget <= 0:
-                break
+        # Primary references have priority over every optional secondary
+        # reference. Do not stop evaluating styles because earlier pairs have two images.
+        for slot in active[:budget]:
             if slot not in connected:
                 raise ValueError("Selected Style Reference Set is not connected: " + slot)
             if kwargs.get(slot) is None or all(v is None for v in kwargs[slot]):
@@ -289,7 +301,6 @@ class ModalGenerate:
             pair = _one(kwargs[slot], slot)
             if not isinstance(pair, (list, tuple)) or len(pair) != 2 or pair[0] is None:
                 raise ValueError("Expected a Style Reference Set: " + slot)
-            budget -= sum(v is not None for v in (pair if use_second else pair[:1]))
         return []
 
     def generate(self, unique_id, dynprompt, execution_list, **kwargs):
@@ -345,6 +356,14 @@ class ModalGenerate:
                                             val("seed"), val("character_strength"), use_second)
             if style_batch["warning"]:
                 print("[modal_bridge] WARNING: " + style_batch["warning"], flush=True)
+            print("[modal_bridge] integrated style plan:", json.dumps({
+                "job_id": job_id, "batch_size": val("batch_size"),
+                "selected": selection, "active": selection[:val("batch_size")],
+                "retained": style_batch["styles"],
+                "chara_refs": sum(int(values[k].shape[0]) for k in SOCKETS[:2] if k in values),
+                "seed_cycles": len(style_batch["cycle_seeds"]),
+                "warning": style_batch["warning"],
+            }, separators=(",", ":")), flush=True)
         client = Client()
         assets, encoded, refresh_ids = encode_inputs(values, client.cache)
         has_refs = any(is_reference_socket(name) for name in assets)

@@ -656,16 +656,22 @@ class RecoveryTest(unittest.TestCase):
             self.assertEqual(n.check_lazy_status(**base), ["style_plan"])
             self.assertEqual(n.check_lazy_status(**base,style_plan=[plan]), [])
             self.assertEqual(module.unpack_style_plan([plan])[:3], (False,.8,["style_preset_2"]))
-            # Four two-picture styles plus 2 Chara refs: only first 3 Style
-            # sources evaluated, fourth remains lazy (and warning is emitted).
+            # Four two-picture styles plus 2 Chara refs: evaluate all four
+            # primaries; second images must not exhaust the lazy budget.
             keys = ["style_preset_2","style_preset_3","style_preset_4","style_preset_5"]
             connected = {k:["source",0] for k in keys}
             args = dict(batch_size=[4],style_selection=[json.dumps(keys)],style_strength=[1.0],
                         character_strength=[1.0],character=[img],character_2=[img],style_use_second=[True])
             self.assertEqual(n.check_lazy_status(**base,**args), [keys[0]])
-            for key in keys[:3]:
+            for i, key in enumerate(keys):
+                self.assertEqual(n.check_lazy_status(**base,**args), [keys[i]])
                 args[key] = [(img,img)]
             self.assertEqual(n.check_lazy_status(**base,**args), [])
+            # With seven shared Chara pictures, only one style can fit.
+            args["character"] = [np.zeros((6,8,8,3),dtype=np.float32)]
+            del args[keys[-1]]
+            self.assertEqual(n.check_lazy_status(**base,**args), [])
+            args["character"] = [img]
             # A larger selection than batch size only evaluates the first row.
             args["batch_size"] = [1]
             for key in keys[:3]:
@@ -683,7 +689,7 @@ class RecoveryTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "no Modal job submitted"):
             self.client.check_style_batch_snapref(self.root)
 
-    def test_style_reference_limit_trims_tail_and_cycles_remaining_styles(self):
+    def test_style_reference_limit_preserves_primaries_before_optional_secondaries(self):
         comfy = types.ModuleType("comfy")
         comfy.__path__ = []
         comfy.samplers = types.ModuleType("comfy.samplers")
@@ -701,17 +707,41 @@ class RecoveryTest(unittest.TestCase):
             names = [f"style_preset_{i}" for i in range(1,5)]
             img = np.zeros((1,8,8,3),dtype=np.float32)
             values = dict(character=img,character_2=img)
-            presets = {k:[(img,img)] for k in names[:3]}
+            presets = {k:[(img,img)] for k in names}
             plan = node.build_style_batch(values,names,presets,4,42,1.0)
             self.assertEqual(len(values),8)
-            self.assertEqual(style_rows(plan,4),[*names[:3],names[0]])
-            self.assertTrue(plan["warning"])
-            self.assertEqual(plan["cycle_seeds"],cycle_seeds(42,4,3))
-            # If only one ref fits, keep that style with its first image.
+            self.assertEqual(style_rows(plan,4),names)
+            self.assertEqual([len(row["refs"]) for row in plan["styles"]], [2,2,1,1])
+            self.assertIn("Style2 pictures=2", plan["warning"])
+            self.assertIn("whole styles=0", plan["warning"])
+            self.assertEqual(plan["cycle_seeds"], [42])
+            # A reduced capacity still keeps every primary that fits.
             values = {"character": np.zeros((3,8,8,3),dtype=np.float32)}
             plan = node.build_style_batch(values,names,presets,4,42,1.0)
-            self.assertEqual(len(plan["styles"][-1]["refs"]),1)
-            self.assertTrue(plan["warning"])
+            self.assertEqual(style_rows(plan,4),names)
+            self.assertEqual([len(row["refs"]) for row in plan["styles"]], [2,1,1,1])
+            self.assertIn("Style2 pictures=3", plan["warning"])
+            # Style2 OFF does not spend optional slots or warn about them.
+            values = dict(character=img,character_2=img)
+            plan = node.build_style_batch(values,names,presets,4,42,1.0,use_second=False)
+            self.assertEqual(len(values),6)
+            self.assertEqual(style_rows(plan,4),names)
+            self.assertEqual(plan["warning"], "")
+            # A whole style can be dropped only when even primary images do not fit.
+            names = [f"style_preset_{i}" for i in range(1,8)]
+            presets = {k:[(img,img)] for k in names[:6]}
+            values = dict(character=img,character_2=img)
+            plan = node.build_style_batch(values,names,presets,7,42,1.0)
+            self.assertEqual(len(values),8)
+            self.assertEqual(style_rows(plan,7),[*names[:6],names[0]])
+            self.assertEqual([len(row["refs"]) for row in plan["styles"]], [1]*6)
+            self.assertIn("whole styles=1", plan["warning"])
+            self.assertEqual(plan["cycle_seeds"],cycle_seeds(42,7,6))
+            # Batch 4 / Style 3 wraps and reseeds, as intended.
+            values = dict(character=img,character_2=img)
+            plan = node.build_style_batch(values,names[:3],presets,4,42,1.0)
+            self.assertEqual(style_rows(plan,4),[*names[:3],names[0]])
+            self.assertEqual(plan["cycle_seeds"],cycle_seeds(42,4,3))
 
     def test_model_selection_never_combines_exclusive_lora_and_snapref(self):
         # Import the actual node without CUDA/ComfyUI; only the pure selection

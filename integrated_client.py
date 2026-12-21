@@ -396,18 +396,16 @@ class Client:
                     last_state = state
                 detail = job.get("progress")
                 if state == "running" and isinstance(detail, dict):
-                    # Forward every successful status observation, including an
-                    # unchanged count: reconnects can recover the current Step.
-                    # Do not issue another remote call or count heartbeats as steps.
-                    report("running", detail)
+                    # Only new observed counts reach ComfyUI's native bar.
                     if detail != last_progress:
+                        report("running", detail)
                         last_progress = detail
                         progress_updates += 1
                         if detail.get("stage") in ("sampling", "decode", "result_encode", "persisting"):
                             step, total = detail.get("step"), detail.get("total")
                             if type(step) is int and type(total) is int and 0 <= step <= total and total > 0:
                                 last_sampling_progress = {"step": step, "total": total}
-                elif changed or state not in _TERMINAL:
+                elif changed:
                     report(state)
                 if (state in ("queued", "running", "completed", "received")
                         or job.get("call_id")) and not seen_accept:

@@ -309,9 +309,11 @@ def _run(request):
     try:
         from gpu_runtime import ProgressPublisher
         try:
-            key = _progress_key(jid, dg, cid)
-            publisher = ProgressPublisher(lambda update: progress_store.put.aio(key, update))
-            publisher.publish({"stage": "bootstrap"})
+            # Keep the job/call progress identity independent of the SnapRef
+            # cache digest. Bind it once; callbacks run after SnapRef loading.
+            progress_key = _progress_key(jid, dg, cid)
+            publisher = ProgressPublisher(
+                lambda update, progress_key=progress_key: progress_store.put.aio(progress_key, update))
         except Exception as exc:
             print("[modal_bridge] progress initialization failed:", type(exc).__name__, flush=True)
         if request["runtime_version"] != RUNTIME_ID:
@@ -337,17 +339,17 @@ def _run(request):
         snapref_cache_hit = None
         if hashes:
             from gpu_runtime import load_snapref
-            key = digest(hashes)
-            snapref_cache_hit = key in _SNAPREF
+            snapref_key = digest(hashes)
+            snapref_cache_hit = snapref_key in _SNAPREF
             if not snapref_cache_hit:
                 source = _snapref_source(hashes)
                 target = Path(tempfile.mkdtemp(prefix="mb-snapref-"))
                 for name, data in source.items():
                     (target / name).write_bytes(data)
                 mark_setup("snapref_source")
-                _SNAPREF[key] = load_snapref(target, hashes)
+                _SNAPREF[snapref_key] = load_snapref(target, hashes)
                 mark_setup("snapref_import")
-            snap_class = _SNAPREF[key]
+            snap_class = _SNAPREF[snapref_key]
         mark_setup("snapref_lookup")
         def read_asset(aid):
             folder = ROOT / "_assets/v1" / aid[:2] / aid
@@ -367,8 +369,7 @@ def _run(request):
                 first_operator = False
             if stage == "sampling":
                 sampling_elapsed = time.monotonic() - entry_mono
-            if publisher:
-                publisher.publish(dict(last_sample, stage=stage))
+            # Operator phases are timing diagnostics, not sampler progress.
 
         def sampling_progress(step, total):
             nonlocal last_step_report, last_sample, first_sample, sample_callbacks

@@ -299,35 +299,17 @@ class ModalGenerate:
             raise RuntimeError("Modal Generate requires the standard ComfyUI Queue")
         node_id = str(_one(unique_id, "unique_id"))
         job_id = hashlib.sha256((str(ctx.prompt_id) + ":" + node_id).encode()).hexdigest()
-        # ComfyUI's native bar receives only an observed sampler numerator
-        # and denominator. The phase text is delivered separately.
+        # Same native ProgressBar hook as ComfyUI's own sampling callback.
+        # No custom UI events, phase percentages, DOM patches or preview data.
         bar = comfy.utils.ProgressBar(1, node_id=node_id)
         last_value = None
-        progress_ui_error = False
 
         def progress(stage, detail=None):
-            nonlocal last_value, progress_ui_error
+            nonlocal last_value
             value = queue_progress(last_value, stage, detail)
             if value != last_value:
                 bar.update_absolute(*value)
                 last_value = value
-            try:
-                from comfy_execution.progress import get_progress_state
-                from server import PromptServer
-                client_id = get_progress_state().client_id
-                if client_id is not None:
-                    PromptServer.instance.send_sync(
-                        "modal_bridge.integrated_progress",
-                        dict(detail or {}, state=stage, node=node_id,
-                             prompt_id=str(ctx.prompt_id)), sid=client_id)
-            except Exception as exc:
-                # Telemetry must not fail an otherwise valid generation, but
-                # a broken UI channel must be visible in the NAS log.
-                if not progress_ui_error:
-                    progress_ui_error = True
-                    print("[modal_bridge] integrated progress UI:",
-                          type(exc).__name__, str(exc), flush=True)
-        progress("preparing")
 
         def val(name):
             return _one(kwargs[name], name)
@@ -363,7 +345,6 @@ class ModalGenerate:
                                             val("seed"), val("character_strength"), use_second)
             if style_batch["warning"]:
                 print("[modal_bridge] WARNING: " + style_batch["warning"], flush=True)
-                progress("style_warning", {"message": style_batch["warning"]})
         client = Client()
         assets, encoded, refresh_ids = encode_inputs(values, client.cache)
         has_refs = any(is_reference_socket(name) for name in assets)
@@ -407,14 +388,9 @@ class ModalGenerate:
                     client.cache.mark_history_done(jid, dg)
                 except Exception as exc:
                     print("[modal_bridge] pending history deferred:", type(exc).__name__, flush=True)
-        try:
-            result = client.generate(request, encoded, history=history, accepted=accepted,
-                                     progress=progress, started_at=started_at, refresh_ids=refresh_ids)
-        except BaseException:
-            progress("failed")
-            raise
+        result = client.generate(request, encoded, history=history, accepted=accepted,
+                                 progress=progress, started_at=started_at, refresh_ids=refresh_ids)
         settings = client.cache.settings(job_id)
-        progress("received")
         return (torch.from_numpy(result), settings)
 
 

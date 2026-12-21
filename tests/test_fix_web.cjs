@@ -65,85 +65,12 @@ test("Integrated toolbar keeps Setup and recovery without waking legacy health o
   assert.deepEqual(legacyCalls, []);
 });
 
-test("Integrated Step status replaces the current-node estimate, recovers on a DOM change and never fakes a Step", () => {
-  let extension, observe, timer;
-  const listeners = new Map();
-  const container = () => ({
-    children: [],
-    appendChild(el) { el.remove(); this.children.push(el); el.parentNode = this; el.isConnected = true; },
-  });
-  const body = container();
-  const makeSummary = () => {
-    const row = container();
-    const title = { parentElement: row, style: { display: "" } };
-    const percent = { style: { display: "inline" } };
-    row.querySelector = () => percent;
-    return { row, title, percent, querySelector: () => title, querySelectorAll: () => [{}, {}] };
-  };
-  let summary = null;
-  const expected = { prompt_id: "prompt-a", node: "9" };
-  const sandbox = {
-    app: {
-      registerExtension: (value) => { extension = value; },
-      graph: { getNodeById: () => null },
-      extensionManager: { setting: { get: () => true } },
-    },
-    api: { addEventListener: (name, fn) => listeners.set(name, fn) },
-    setTimeout(fn) { timer = fn; return 1; }, clearTimeout() { timer = null; },
-    MutationObserver: class { constructor(callback) { observe = callback; } observe() {} disconnect() {} },
-    document: {
-      body, querySelectorAll: () => summary ? [summary] : [],
-      createElement: () => ({
-        ...domEl(), isConnected: false,
-        remove() {
-          if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(x => x !== this);
-          this.parentNode = null;
-          this.isConnected = false;
-        }
-      }),
-    },
-  };
-  const progressSource = fs.readFileSync(path.join(__dirname, "../web/integrated_progress.js"), "utf8");
-  vm.runInNewContext(progressSource.replace(/^import .*;$/gm, ""), sandbox);
-  extension.setup();
-  const update = (detail) => listeners.get("modal_bridge.integrated_progress")({
-    detail: { ...expected, state: "running", ...detail },
-  });
-  update({ stage: "sampling" });
-  assert.equal(body.children[0].textContent, "Sampling · awaiting Step");
-  summary = makeSummary();
-  observe();
-  assert.equal(body.children.length, 0);
-  let status = summary.row.children[0];
-  assert.equal(summary.title.style.display, "none");
-  assert.equal(summary.percent.style.display, "none");
-  update({ stage: "sampling", step: 12, total: 30, seconds_per_step: 1.5, eta_s: 27 });
-  assert.equal(status.textContent, "Step 12/30");
-  assert.equal(status.title, "Step 12/30 · 1.5s/it · ETA 27s");
-  timer();
-  assert.equal(status.textContent, "Step 12/30 · status stale");
-  update({ stage: "sampling", step: 12, total: 30 });
-  assert.equal(status.textContent, "Step 12/30");
-  listeners.get("reconnecting")();
-  assert.equal(status.textContent, "Step 12/30 · status stale");
-  extension.settings[0].onChange(false);
-  assert.equal(summary.row.children.length, 0);
-  assert.equal(summary.title.style.display, "");
-  assert.equal(summary.percent.style.display, "inline");
-  extension.settings[0].onChange(true);
-  status = summary.row.children[0];
-  update({ stage: "decode", step: 30, total: 30 });
-  assert.equal(status.textContent, "Decoding · Step 30/30");
-  const old = summary;
-  summary = makeSummary();
-  observe();
-  assert.equal(old.title.style.display, "");
-  assert.equal(summary.row.children[0], status);
-  listeners.get("execution_success")({ detail: { prompt_id: "unrelated" } });
-  assert.equal(status.isConnected, true);
-  listeners.get("execution_success")({ detail: expected });
-  assert.equal(summary.row.children.length, 0);
-  assert.equal(summary.percent.style.display, "inline");
+test("Integrated Generate keeps ComfyUI's native progress presentation", () => {
+  assert.equal(fs.existsSync(path.join(__dirname, "../web/integrated_progress.js")), false);
+  const nodeSource = fs.readFileSync(path.join(__dirname, "../integrated_node.py"), "utf8");
+  assert.match(nodeSource, /comfy\.utils\.ProgressBar\(1, node_id=node_id\)/);
+  assert.match(nodeSource, /bar\.update_absolute\(\*value\)/);
+  assert.doesNotMatch(nodeSource, /modal_bridge\.integrated_progress/);
 });
 
 // 假 DOM:够 newProgress / 部署面板用。querySelector 按选择器缓存同一个假元素。

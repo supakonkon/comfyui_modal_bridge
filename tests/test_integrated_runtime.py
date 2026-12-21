@@ -1,4 +1,5 @@
 """CPU-only integration checks, no Modal calls or real model execution."""
+import ast
 import copy
 import json
 import asyncio
@@ -207,6 +208,99 @@ class IntegratedTest(unittest.TestCase):
         self.assertEqual(publisher.stats()["writes_ok"], 1)
         self.assertEqual(publisher.stats()["writes_failed"], 1)
         self.assertEqual(publisher.stats()["writes_skipped"], 1)
+
+    def test_snapref_worker_publishes_observed_steps_to_same_job_key_read_by_status(self):
+        # Exercise the real service functions (without importing Modal, starting
+        # containers or loading models). A fake Dict retains the actual keys.
+        # With the old late-bound 'key', SnapRef loading redirects every write
+        # from the worker's job key to the shared SnapRef digest.
+        import re
+        import time
+        source = Path(__file__).resolve().parents[1] / "modal_app" / "integrated_service.py"
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        wanted = {"_progress_key", "_run", "integrated_control"}
+        functions = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted]
+        self.assertEqual({n.name for n in functions}, wanted)
+        for fn in functions:
+            fn.decorator_list = []
+        r = request()
+        hashes = {name: "c" * 64 for name in
+                  ("__init__.py", "adapter_info.py", "mix.py", "mix_attention.py", "mix_rules.py", "simple.py")}
+        r["assets"]["character"] = {"id": "d" * 64, "dtype": "float32", "shape": [1, 64, 64, 3],
+                                    "layout": "BHWC"}
+        r["snapref"]["source_hashes"] = hashes
+        r["snapref"]["enabled"] = True
+        r["snapref"]["adapter"] = "SnapRef.safetensors"
+        jid, dg, cid = r["job_id"], request_digest(r), "fc-test"
+        store = {}
+        writes = []
+
+        async def put(key, update):
+            writes.append(key)
+            store[key] = update
+            return True
+
+        class Pending:
+            def get(self, timeout=0):
+                raise TimeoutError()
+
+        fake_modal = types.SimpleNamespace(
+            current_function_call_id=lambda: cid,
+            FunctionCall=types.SimpleNamespace(from_id=lambda _: Pending()),
+            exception=types.SimpleNamespace(
+                FunctionTimeoutError=type("FunctionTimeoutError", (Exception,), {}),
+                TimeoutError=TimeoutError, InputCancellation=type("InputCancellation", (Exception,), {})))
+        fake_gpu = types.ModuleType("gpu_runtime")
+        fake_gpu.ProgressPublisher = ProgressPublisher
+        fake_gpu.bootstrap = lambda *a: "nodes"
+        fake_gpu.load_snapref = lambda *a: "snapref class"
+        fake_torch = types.ModuleType("torch")
+        fake_torch.cuda = types.SimpleNamespace(get_device_name=lambda: "NVIDIA L4")
+        fake_paths = types.ModuleType("folder_paths")
+        fake_paths.add_model_folder_path = lambda *a, **kw: None
+        def status(job, digest):
+            self.assertEqual((job, digest), (jid, dg))
+            return dict(status="running", call_id=cid)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def make_source_dir(**kwargs):
+                path = root / "snapref"
+                path.mkdir(exist_ok=True)
+                return str(path)
+            env = dict(time=time, json=json, re=re, Path=Path, modal=fake_modal, request_digest=request_digest,
+                       digest=lambda _: "snapref-source-digest", RUNTIME_ID=r["runtime_version"], TAG="test",
+                       _NODES=None, _SNAPREF={}, DISABLE_DYNAMIC=False, MODELS=root, ROOT=root, transfer=Volume(),
+                       models=Volume(), _control=lambda *a: True, _coord=lambda: types.SimpleNamespace(status=status),
+                       _locked=lambda fn, *a: fn(*a), _recover_result=lambda c, jid, dg, job: job,
+                       _snapref_source=lambda _: {"mix.py": b"source"}, _result_path=lambda _: root / "result",
+                       tempfile=types.SimpleNamespace(mkdtemp=make_source_dir),
+                       progress_store=types.SimpleNamespace(put=types.SimpleNamespace(aio=put), get=store.get))
+            exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), env)
+            job_key = env["_progress_key"](jid, dg, cid)
+            identity = dict(job_id=jid, digest=dg)
+            observed = []
+            def generate(nodes, req, read_asset, snap_class, progress, sampling_progress):
+                self.assertEqual(snap_class, "snapref class")
+                self.assertEqual(nodes, "nodes")
+                progress("unet")
+                self.assertNotIn("step", env["integrated_control"]("status", identity).get("progress", {}))
+                progress("sampling")
+                sampling_progress(1, 8)
+                observed.append(env["integrated_control"]("status", identity)["progress"]["step"])
+                sampling_progress(8, 8)
+                observed.append(env["integrated_control"]("status", identity)["progress"]["step"])
+                progress("decode")
+                return {"asset": {"shape": [1, 64, 64, 3]}}, b"data", {}
+            fake_gpu.generate = generate
+            with patch.dict(sys.modules, {"gpu_runtime": fake_gpu, "torch": fake_torch, "folder_paths": fake_paths}):
+                result = env["_run"](r)
+            self.assertTrue(result["completed"])
+            self.assertEqual(observed, [1, 8])
+            self.assertEqual(writes, [job_key, job_key])
+            self.assertEqual(set(store), {job_key})
+            self.assertEqual(store[job_key]["total"], 8)
+            self.assertEqual(store[job_key]["step"], 8)
+            self.assertEqual(set(env["_SNAPREF"]), {"snapref-source-digest"})
 
     def test_codec(self):
         x = np.random.default_rng(1).random((1, 32, 32, 3), dtype=np.float32)
@@ -826,7 +920,7 @@ class RecoveryTest(unittest.TestCase):
             with patch.object(self.client.time, "sleep"):
                 result = FakeClient().generate(self.r, {}, progress=lambda stage, detail: reports.append((stage, detail)))
         self.assertEqual(result.tobytes(), self.arr.tobytes())
-        self.assertEqual([d["step"] for _, d in reports if d], [1, 1, 5])
+        self.assertEqual([d["step"] for _, d in reports if d], [1, 5])
         self.assertEqual(actions, ["reserve", "submit", "status", "status", "status", "status", "ack"])
         execution = json.loads(self.cache.settings(self.jid))["execution"]
         self.assertEqual(execution["setup_timings_s"], {"begin_compute": 1.0, "bootstrap": 9.0})

@@ -5,13 +5,17 @@ datagram send and name lookup, and an installed hook cannot be removed. Anything
 the selected proxy therefore terminates the process before a packet leaves it. This is a leak
 barrier for our own dependencies, not a sandbox against hostile code.
 """
+import base64
+import functools
 import ipaddress
+import json
 import os
+import re
 import shlex
 import socket
 import subprocess
 import sys
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 EXIT_BLOCKED = 97
 installed = False
@@ -57,6 +61,31 @@ def proxy_auth(url: str):
     if parts.username is None:
         return None
     return unquote(parts.username), unquote(parts.password or "")
+
+
+@functools.lru_cache(maxsize=32)
+def _secret_pattern(values):
+    forms = set()
+    for value in values:
+        for form in (value, quote(value), quote(value, safe=""), repr(value)[1:-1], json.dumps(value)[1:-1]):
+            forms.add(form)
+    # Short values are hidden only as separate words: replacing every "a" would destroy the message.
+    parts = [re.escape(f) if len(f) >= 4 else rf"(?<![A-Za-z0-9]){re.escape(f)}(?![A-Za-z0-9])"
+             for f in sorted(forms, key=len, reverse=True)]
+    return re.compile("|".join(parts))
+
+
+def redact(text, proxy_url: str, secrets=()) -> str:
+    """Remove the proxy URL, its user name and password, and the given secrets (Modal token id / secret)."""
+    text, values = str(text), {str(s) for s in secrets if s}
+    if proxy_url:
+        netloc = urlsplit(proxy_url).netloc
+        text = text.replace(proxy_url, "<proxy>").replace(netloc, "<proxy>")
+        auth = proxy_auth(proxy_url)
+        if auth:
+            pair = ":".join(auth)
+            values |= {v for v in (*auth, pair, base64.b64encode(pair.encode()).decode()) if v}
+    return _secret_pattern(tuple(sorted(values))).sub("***", text) if values else text
 
 
 def _text(host):

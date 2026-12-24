@@ -36,18 +36,17 @@ class Failure(Exception):
         self.kind, self.sent, self.remote_type = kind, sent, remote_type
 
 
-def redact(text) -> str:
-    text = str(text)
-    if PROXY:
-        text = text.replace(PROXY, "<proxy>")
-        netloc = urlsplit(PROXY).netloc
-        text = text.replace(netloc, "<proxy>")
-        if "@" in netloc:
-            secret = netloc.rpartition("@")[0]
-            for value in {secret, secret.partition(":")[2], *(guard.proxy_auth(PROXY) or ())[1:]}:
-                if len(value) >= 4:
-                    text = text.replace(value, "***")
-    return text
+def redact(text, extra=()) -> str:
+    """The parent puts the route's Modal token into our environment; the SDK may instead have read one
+    from ~/.modal.toml."""
+    secrets = [os.environ.get("MODAL_TOKEN_ID"), os.environ.get("MODAL_TOKEN_SECRET"), *extra]
+    config = getattr(sys.modules.get("modal.config"), "config", None)
+    if config is not None:
+        try:
+            secrets += [config.get("token_id"), config.get("token_secret")]
+        except Exception as e:
+            print(f"[modal_comm] SDK token lookup failed ({type(e).__name__})", file=sys.stderr)
+    return guard.redact(text, PROXY, secrets)
 
 
 # ── proxy reachability ──────────────────────────────────────────────────────
@@ -313,6 +312,8 @@ class Cli:
             if guard.is_bypass_var(name):
                 raise Failure("blocked", f"{name} may not be overridden for the Modal CLI", sent=False)
             env[name] = value
+        # A first deployment passes a token that is not in the route yet.
+        tokens = [p["env"].get(name) for name in ("MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET")]
         proc = subprocess.Popen(
             [sys.executable, os.path.join(_HERE, "child.py"), "--cli", *p["args"]],
             cwd=p.get("cwd") or None, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -320,7 +321,7 @@ class Cli:
         self.running.add(proc)
         try:
             for line in proc.stdout:
-                emit(redact(line))
+                emit(redact(line, tokens))
             return proc.wait()
         finally:
             self.running.discard(proc)

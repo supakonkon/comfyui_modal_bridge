@@ -27,7 +27,7 @@ from pathlib import Path
 from urllib.parse import quote, unquote, urlencode, urlsplit
 
 from . import wire
-from .guard import EXIT_BLOCKED, is_bypass_var
+from .guard import EXIT_BLOCKED, is_bypass_var, redact
 
 PROFILE_KEY = "communication_profile"        # selected profile name
 PROFILES_KEY = "communication_profiles"      # {name: "host:port" | {"endpoint", "username", "password"}}
@@ -136,6 +136,22 @@ def load_nas_config() -> dict:
     return config._read_config_file(Path(override) if override else config._config_path()) or {}
 
 
+def _git_environment(env) -> dict:
+    """The SDK reads commit metadata with local git commands. The user's git config must not make those
+    start another program (fsmonitor, hooks, signature check), fetch missing objects or ask for a password."""
+    try:
+        count = int(env.get("GIT_CONFIG_COUNT") or 0)
+    except ValueError:
+        count = 0
+    out = {"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "", "GIT_OPTIONAL_LOCKS": "0", "GIT_PAGER": "cat",
+           "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "none"}
+    for key, value in (("core.fsmonitor", "false"), ("core.hooksPath", os.devnull),
+                       ("log.showSignature", "false"), ("credential.helper", "")):
+        out[f"GIT_CONFIG_KEY_{count}"], out[f"GIT_CONFIG_VALUE_{count}"] = key, value
+        count += 1
+    return {**out, "GIT_CONFIG_COUNT": str(count)}
+
+
 def child_environment(route: Route, base=None) -> dict:
     """A separate environment for one route. os.environ itself is never modified."""
     env = {k: v for k, v in (os.environ if base is None else base).items() if not is_bypass_var(k)}
@@ -148,6 +164,7 @@ def child_environment(route: Route, base=None) -> dict:
     if route.token_secret:
         env["MODAL_TOKEN_SECRET"] = route.token_secret
     env["PYTHONIOENCODING"] = "utf-8"
+    env.update(_git_environment(env))
     return env
 
 
@@ -164,10 +181,7 @@ class _Worker:
         threading.Thread(target=self._log, daemon=True).start()
 
     def _clean(self, text):
-        text = text.replace(self.route.proxy_url, "<proxy>")
-        for secret in (self.route.password, quote(self.route.password, safe="")):
-            text = text.replace(secret, "***") if len(secret) >= 4 else text
-        return text
+        return redact(text, self.route.proxy_url, (self.route.token_id, self.route.token_secret))
 
     def _log(self):
         for line in io.TextIOWrapper(self.proc.stderr, encoding="utf-8", errors="replace"):

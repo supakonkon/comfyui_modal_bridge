@@ -1349,3 +1349,57 @@ test("F-P3-8 dep.fail 如实描述:不再说『云端保持原样』,提到 Secr
   assert(T.zh.includes("Secret") && T.zh.includes("私有节点"), T.zh);
   assert(T.en.includes("Secret") && T.en.includes("private node"), T.en);
 });
+
+// =============================================================================
+// 通信モード(issue #8):只有项目名和已登记 profile 的单选
+// =============================================================================
+const COMM_CFG = { modal_workspace: "ws", modal_token_id: "ak-1", has_token_secret: true,
+                   communication_profiles: ["vpn-a", "vpn-<b>"], communication_profile: "vpn-a" };
+
+test("Setup lists only registered communication modes, above everything else, with one selected", async () => {
+  const d = await openDialog({ "/modal_bridge/config": json(200, COMM_CFG),
+                               "/modal_bridge/version": json(200, { reachable: false }) });
+  const html = d.panel.innerHTML;
+  assert(html.indexOf('id="mb-dep-comm"') > 0);
+  assert(html.indexOf('id="mb-dep-comm"') < html.indexOf("dlg.grp.conn"), "must be at the top of the dialog");
+  const section = html.slice(html.indexOf("dlg.comm.title"), html.indexOf("dlg.grp.conn"));
+  assert(!/VPN|Direct|Cloud/i.test(section), "no explanatory text");
+  const radios = d.q("#mb-dep-comm").innerHTML;
+  assert.equal((radios.match(/type="radio" name="mb-dep-comm"/g) || []).length, 2);
+  assert.equal((radios.match(/ checked/g) || []).length, 1);
+  assert.match(radios, /value="vpn-a" checked/);
+  assert(!radios.includes("vpn-<b>") && radios.includes("vpn-&lt;b&gt;"));
+  assert(!/direct|inherit|default/i.test(radios));
+});
+
+test("no selection is invented when none is saved", async () => {
+  const d = await openDialog({ "/modal_bridge/config": json(200, { ...COMM_CFG, communication_profile: "" }),
+                               "/modal_bridge/version": json(200, { reachable: false }) });
+  assert(!d.q("#mb-dep-comm").innerHTML.includes("checked"));
+});
+
+test("choosing a mode saves only that field; a failed save restores the effective one; Test waits for it", async () => {
+  const posts = [], order = [];
+  let fail = false;
+  const d = await openDialog({
+    "/modal_bridge/config": async (o) => {
+      if (!o || o.method !== "POST") return json(200, COMM_CFG);
+      posts.push(JSON.parse(o.body));
+      await ticks(3);
+      order.push("saved");
+      return fail ? json(400, { error: "refused" }) : json(200, {});
+    },
+    "/modal_bridge/health": () => { order.push("health"); return json(200, { ok: false, error: "x" }); },
+    "/modal_bridge/version": json(200, { reachable: false }),
+  });
+  d.q("#mb-dep-comm").onchange({ target: { value: "vpn-<b>" } });
+  await d.q("#mb-dep-test").onclick();
+  assert.deepEqual(order, ["saved", "health"]);
+  assert.deepEqual(posts, [{ communication_profile: "vpn-<b>" }]);
+  assert.equal(d.obs.streams.length, 0, "changing the mode must not deploy");
+  fail = true;
+  d.q("#mb-dep-comm").onchange({ target: { value: "vpn-a" } });
+  await ticks(10);
+  assert.match(d.q("#mb-dep-comm").innerHTML, /value="vpn-&lt;b&gt;" checked/, "back to what is really saved");
+  assert(d.q("#mb-dep-status").textContent.includes("set.save_failed"));
+});

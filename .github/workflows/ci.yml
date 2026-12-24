@@ -74,6 +74,26 @@ jobs:
       - name: Security lint (Bandit MEDIUM+)
         run: pip install bandit && bandit -r . -x ./tests,./.github,./.venv -ll -q
 
+  # 通信子进程的 guard 要对着**实际锁定的 SDK**验证(gRPC / Blob HTTP / CLI,issue #8)。单独一个 job:
+  # 上面的 test 故意不装 modal。依赖直接取 requirements.txt,升级 SDK 时这里自动跟着验。
+  modal-sdk:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install plugin requirements
+        run: pip install pytest -r requirements.txt
+      - name: SDK and proxy extra are importable (otherwise the SDK tests would be skipped)
+        run: python -c "import modal, python_socks, aiohttp_socks; print(modal.__version__)"
+      - name: Communication contract with the pinned SDK
+        run: bash .github/ci-offline.sh python -m pytest tests/test_comm.py -q -rs
+
   lint-js:
     # 前端是半个代码库(web/modal_bridge.js),但 Python 那条管不到它 —— 单独跑一次语法检查。
     runs-on: ubuntu-latest

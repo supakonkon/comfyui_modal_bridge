@@ -697,13 +697,13 @@ def test_no_modal_entry_point_outside_the_communication_process():
     assert found == allowed
 
 
-def test_secret_update_and_gpu_probe_only_run_inside_the_guard():
+def test_gpu_probe_only_runs_inside_the_guard(tmp_path):
     src = (ROOT / "modal_app" / "pure_gpu_probe.py").read_text(encoding="utf-8")
     assert 'getattr(sys.modules.get("guard"), "installed", False)' in src.split('if __name__ == "__main__":')[1]
-    r = _guarded("import runpy\nsys.argv = ['x', '--help']\n"
-                 f"runpy.run_path({str(ROOT / 'modal_app' / 'pure_gpu_probe.py')!r}, run_name='__main__')",
-                 "127.0.0.1:9")
-    assert guard.EXIT_BLOCKED != r.returncode, r.stderr
+    (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+    r = subprocess.run([sys.executable, str(ROOT / "modal_app" / "pure_gpu_probe.py"),
+                        "--config", str(tmp_path / "config.json")], capture_output=True, text=True, timeout=60)
+    assert r.returncode != 0 and "Communication mode is not selected" in r.stderr, r.stderr
 
 
 # ── the pinned SDK ──────────────────────────────────────────────────────────

@@ -232,6 +232,8 @@ class Http:
                    "allow_redirects": False,
                    "timeout": timeout}
         headers = {**p["headers"], "Accept-Encoding": "identity"}
+        if not urlsplit(url).path:
+            url = urlsplit(url)._replace(path="/").geturl()
         for _ in range(_MAX_REDIRECTS + 1):
             if urlsplit(url).scheme != "https" or not urlsplit(url).hostname:
                 raise Failure("blocked", "only https:// is allowed on the Modal route", sent=False)

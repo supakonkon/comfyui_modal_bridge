@@ -516,8 +516,9 @@ class _Session:
     def get(self, url, **kw):
         return self._request("GET", url, **kw)
 
-    def post(self, url, json=None, **kw):
-        return self._request("POST", url, body=_dumps(json), **kw)
+    def post(self, url, json=None, headers=None, **kw):
+        headers = {"Content-Type": "application/json", **(headers or {})}
+        return self._request("POST", url, body=_dumps(json), headers=headers, **kw)
 
 
 def _dumps(value) -> bytes:

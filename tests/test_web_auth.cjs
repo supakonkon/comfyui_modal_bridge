@@ -57,6 +57,7 @@ function setup({ saved = "", answer = "test-cap", fetch, via } = {}) {
   const next = () => (queue ? (queue.length > 1 ? queue.shift() : queue[0]) : single);
   const sandbox = {
     Headers, t: (key) => key,
+    AbortSignal: { timeout: (ms) => ({ ms }) },
     localStorage: {
       getItem: () => saved, setItem: (_key, value) => { saved = value; },
       removeItem: () => { saved = ""; },
@@ -84,6 +85,18 @@ test("本机首次配对后重放原始 JSON 请求，已有 token 不再提示"
   assert.equal(t.seen.calls[1].options.headers.get("Content-Type"), "application/json");
   await t.call("/modal_bridge/poll");
   assert.equal(t.seen.prompts, 1);
+});
+
+test("timeoutMs 给每次请求各一个期限(等用户配对的时间不算),不给就没有", async () => {
+  const t = setup();
+  assert.equal((await t.call("/a", {timeoutMs: 15000})).status, 200);
+  const [first, second] = t.seen.calls.map((c) => c.options);
+  assert.equal(first.signal.ms, 15000);
+  assert.equal(second.signal.ms, 15000);
+  assert.notEqual(first.signal, second.signal);
+  assert(!("timeoutMs" in first));
+  await t.call("/b");
+  assert(!("signal" in t.seen.calls[2].options));
 });
 
 test("并发首次请求只配对一次", async () => {

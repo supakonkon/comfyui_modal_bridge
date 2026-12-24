@@ -1500,6 +1500,91 @@ test("a successful save removes only the communication mode's own error", async 
   }
 });
 
+test("after a failed save, Space on the selected mode saves it again, exactly once", async () => {
+  const d = await commDialog();
+  // A browser fires neither click nor change for Space on a checked radio; one that did would click after keyup.
+  const space = (value, { key = " ", click = false } = {}) => {
+    const el = d.q("#mb-dep-comm");
+    const target = commRadios(d).find((r) => r.value === value);
+    if (el.onkeyup) el.onkeyup({ key, target });
+    if (click) el.onclick({ target });
+  };
+  space("vpn-a");
+  assert.deepEqual(d.sent, [], "nothing failed: nothing to repeat");
+  pickMode(d, "vpn-b");
+  await ticks();
+  space("vpn-b");
+  d.saves[0].resolve(false);
+  await ticks();
+  assert.equal(checkedMode(d), "vpn-a");
+  space("vpn-a", { key: "Tab" });
+  space("vpn-c");                          // not selected: left to the browser's own change event
+  await ticks();
+  assert.deepEqual(d.sent, ["vpn-b"]);
+  space("vpn-a", { click: true });
+  space("vpn-a");
+  await ticks();
+  assert.deepEqual(d.sent, ["vpn-b", "vpn-a"]);
+  d.saves[1].resolve(true);
+  await ticks();
+  assert.equal(d.q("#mb-dep-status").textContent, "");
+  space("vpn-a");
+  await ticks();
+  assert.deepEqual(d.sent, ["vpn-b", "vpn-a"]);
+});
+
+test("a save or its confirmation that never answers expires: error shown, usable again, Modal untouched until then", async () => {
+  for (const landed of [false, true]) {        // landed: the save was written, only its answer never came
+    let saved = "vpn-a", hanging = true, health = 0;
+    const expire = [];
+    const hang = (o) => new Promise((_, reject) => {
+      if (o && o.timeoutMs > 0) expire.push(() => reject(new Error("timed out")));
+    });
+    const d = await openDialog({
+      "/modal_bridge/version": json(200, { reachable: false }),
+      "/modal_bridge/health": () => { health++; return json(200, { ok: false, error: "x" }); },
+      "/modal_bridge/config": async (o) => {
+        if (o && o.method === "POST") {
+          const name = JSON.parse(o.body).communication_profile;
+          if (!hanging || landed) saved = name;
+          if (hanging) return hang(o);
+          return json(200, {});
+        }
+        if (hanging && !landed && o && o.timeoutMs) return hang(o);
+        return json(200, { ...COMM_CFG, communication_profiles: ["vpn-a", "vpn-b"], communication_profile: saved });
+      },
+    });
+    const status = d.q("#mb-dep-status"), button = d.q("#mb-dep-test");
+    pickMode(d, "vpn-b");
+    const running = button.onclick();
+    await ticks();
+    assert.equal(expire.length, 1, "the save needs a deadline");
+    assert.equal(health, 0);
+    expire[0]();
+    await ticks();
+    if (landed) {
+      await running;
+      assert.equal(health, 1, "confirmed by reading it back");
+      assert.equal(checkedMode(d), "vpn-b");
+      continue;
+    }
+    assert.equal(expire.length, 2, "the confirmation needs a deadline");
+    assert.equal(health, 0);
+    expire[1]();
+    await running;
+    assert.equal(health, 0, "the save is not confirmed");
+    assert(status.textContent.includes("timed out"), status.textContent);
+    assert.equal(button.disabled, false);
+    assert.equal(checkedMode(d), "vpn-a");
+    hanging = false;
+    pickMode(d, "vpn-b");
+    await button.onclick();
+    assert.equal(health, 1);
+    assert.equal(checkedMode(d), "vpn-b");
+    assert(!status.textContent.includes("timed out"));
+  }
+});
+
 test("the shown mode follows what was really saved: late config read, lost response", async () => {
   const late = await commDialog();
   const read = deferred();

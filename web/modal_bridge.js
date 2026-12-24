@@ -464,8 +464,9 @@ function fmtDur(sec) {
 }
 
 async function bridgeFetch(path, options = {}) {
-  // background:非用户直接触发的请求(见 PAIR_DECLINE_COOLDOWN_MS),不传给 fetchApi
-  const { background = false, ...fetchOptions } = options;
+  // background:非用户直接触发的请求(见 PAIR_DECLINE_COOLDOWN_MS);timeoutMs:每次请求(含读正文)的期限,
+  // 等用户填配对码的时间不算。两个都不传给 fetchApi
+  const { background = false, timeoutMs = 0, ...fetchOptions } = options;
   const pairingAtStart = _capabilityPairing;
   const call = async (allowPair) => {
     const headers = new Headers(fetchOptions.headers || {});
@@ -475,7 +476,8 @@ async function bridgeFetch(path, options = {}) {
       saved = "";
     }
     if (saved) headers.set("X-Modal-Bridge-Capability", saved);
-    const res = await api.fetchApi(path, { ...fetchOptions, headers });
+    const limit = timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {};
+    const res = await api.fetchApi(path, { ...fetchOptions, ...limit, headers });
     if (allowPair && res.status === 403 &&
         res.headers.get("X-Modal-Bridge-Auth") === "capability-required") {
       // 旧请求的 403 不能删掉另一个请求刚配好的 token。
@@ -1574,27 +1576,15 @@ function noteRunning(rec, pData) {
 // 任务固定在提交时的 VPN 上。那条路走不通、而用户已在 Setup 里改选了别的通信模式时,后端带 recovery_profile:
 // 问一次用户,同意才用当前选中的模式继续观察**同一个** job(后端随之改挂,从不重新提交);绝不自动切换。
 // 同意过、但那次恢复没看清任务(网络错 / 401 / 查不到)时,后端不会改挂:之后的轮询按已同意的继续试,不再重复询问。
-// 请求里带上同意的那个名字:确认之后选择又变了(别的标签页)时后端回 409、不切换,带上现在的名字 —— 重新询问。
+// 请求里带上同意的那个名字:确认之后选择又变了(别的标签页)时后端回 409、不切换。这一拍就到此为止 ——
+// 一次探测最多补发一个恢复请求,按现在的名字重新询问是下一拍的事(否则选择来回变时会不停地发)。
 const _recoveryAsked = new Set();
 const _recoveryAgreed = new Set();
-async function probeJobStatus(jobId, agreedMode = null) {
+async function requestJobStatus(jobId, agreedMode = null) {
   try {
     const via = agreedMode ? `&recovery=1&recovery_profile=${encodeURIComponent(agreedMode)}` : "";
     const r = await bridgeFetch(`/modal_bridge/poll?job_id=${encodeURIComponent(jobId)}${via}`, { background: true });
     const d = await r.json().catch(() => ({}));
-    const alt = d && d.recovery_profile !== agreedMode && d.recovery_profile;
-    const key = `${jobId}\n${alt}`;
-    if (alt && (_recoveryAgreed.has(key) || !_recoveryAsked.has(key))) {
-      const agreed = _recoveryAgreed.has(key)
-        || confirm(t("comm.recover", { job: jobId.slice(0, 8), mode: alt, msg: d.error || "" }));
-      _recoveryAsked.add(key);
-      if (agreed) {
-        const probe = await probeJobStatus(jobId, alt);
-        if (probe.transient || probe.status === "auth_failed" || probe.status === "not_found") _recoveryAgreed.add(key);
-        else _recoveryAgreed.delete(key);
-        return probe;
-      }
-    }
     if (!r.ok || !d || typeof d.status !== "string" || !d.status) {
       return { transient: true, data: d };
     }
@@ -1605,6 +1595,20 @@ async function probeJobStatus(jobId, agreedMode = null) {
   } catch (e) {
     return { transient: true, error: e };
   }
+}
+async function probeJobStatus(jobId) {
+  const probe = await requestJobStatus(jobId);
+  const alt = probe.data && probe.data.recovery_profile;
+  const key = `${jobId}\n${alt}`;
+  if (!alt || (_recoveryAsked.has(key) && !_recoveryAgreed.has(key))) return probe;
+  const agreed = _recoveryAgreed.has(key)
+    || confirm(t("comm.recover", { job: jobId.slice(0, 8), mode: alt, msg: probe.data.error || "" }));
+  _recoveryAsked.add(key);
+  if (!agreed) return probe;
+  const recovered = await requestJobStatus(jobId, alt);
+  if (recovered.transient || recovered.status === "auth_failed" || recovered.status === "not_found") _recoveryAgreed.add(key);
+  else _recoveryAgreed.delete(key);
+  return recovered;
 }
 
 // 连续「没看清」的计时与提示(主轮询、刷新恢复共用;2026-10-05 深度 review 第二轮)。
@@ -1836,8 +1840,8 @@ async function requestCancel(jobId, ctx, wfName = null, aliveStatus = null, opts
     let r;
     [r, d] = await send({});
     // 取消走任务固定的 VPN。那条路不可用、而用户已改选了别的通信模式时问一次,同意才改用它取消(同 probeJobStatus)。
-    // 带上同意的名字;确认之后选择又变了,后端不发送、回现在的名字,这里重新询问。
-    while (d.recovery_profile && confirm(t("comm.recover_cancel",
+    // 带上同意的名字;确认之后选择又变了,后端不发送、回 409,按取消失败收尾 —— 再点一次取消会按现在的名字询问。
+    if (d.recovery_profile && confirm(t("comm.recover_cancel",
         { job: jobId.slice(0, 8), mode: d.recovery_profile, msg: d.error || "" }))) {
       [r, d] = await send({ recovery: true, recovery_profile: d.recovery_profile });
     }
@@ -3042,9 +3046,9 @@ const SETTINGS = [
 // =====================================================================
 // GUI 一键部署对话框(依赖由 Manager 安装；后端建 secret → deploy → 写 config)
 // =====================================================================
-async function fetchConfig() {
+async function fetchConfig(options = {}) {
   try {
-    const r = await bridgeFetch("/modal_bridge/config");
+    const r = await bridgeFetch("/modal_bridge/config", options);
     return await r.json();
   } catch (e) { return {}; }
 }
@@ -3156,6 +3160,9 @@ async function refreshVerBanner(panel) {
   el.innerHTML = `${t("dlg.ver.local")}<b style="color:#eee;">${escHtml(v.local)}</b>　·` +
     ` ${t("dlg.ver.deployed")}<b style="color:${color};">${escHtml(dep)}</b> <span style="color:${color};">${escHtml(hint)}</span>`;
 }
+
+// 保存通信模式只写本机的 config。它不回答时,面板里与 Modal 通信的操作都在等它,必须有个期限。
+const COMM_SAVE_TIMEOUT_MS = 15000;
 
 async function openDeployDialog() {
   // 缓存的对话框:语言没变才复用;语言变了则销毁重建(否则文案停在旧语言)
@@ -3400,16 +3407,19 @@ async function openDeployDialog() {
   };
   commEl.onchange = (ev) => pickComm(ev.target.value);
   // 保存失败后单选已退回原来那个,再点它不会触发 change:当作重新确认,再保存一次(否则下面的 commReady 一直不放行)。
-  commEl.onclick = (ev) => {
+  const retryComm = (ev) => {
     if (commFailure && !commPending && ev.target.name === "mb-dep-comm"
         && ev.target.value === cfg.communication_profile) pickComm(ev.target.value);
   };
+  commEl.onclick = retryComm;
+  // 对已选中的单选按空格,浏览器连 click 都不发。用 keyup:按住不放不会重复;万一浏览器随后仍发 click,那时已在保存中,不会存两次。
+  commEl.onkeyup = (ev) => { if (ev.key === " " && ev.target.checked) retryComm(ev); };
   const saveComm = async (name) => {
     let failure = null;
     let answered = false;
     try {
       const r = await bridgeFetch("/modal_bridge/config", {
-        method: "POST", headers: { "Content-Type": "application/json" },
+        method: "POST", headers: { "Content-Type": "application/json" }, timeoutMs: COMM_SAVE_TIMEOUT_MS,
         body: JSON.stringify({ communication_profile: name }),
       });
       answered = true;
@@ -3417,8 +3427,8 @@ async function openDeployDialog() {
       cfg = { ...cfg, communication_profile: name };
     } catch (e) {
       failure = e;
-      if (!answered) {      // 响应丢了,可能其实已经写入:读回来确认
-        const c = await fetchConfig();
+      if (!answered) {      // 响应丢了或超时,可能其实已经写入:读回来确认
+        const c = await fetchConfig({ timeoutMs: COMM_SAVE_TIMEOUT_MS });
         if (c && typeof c.communication_profile === "string") {
           cfg = { ...cfg, communication_profile: c.communication_profile };
           if (c.communication_profile === name) failure = null;

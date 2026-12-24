@@ -120,6 +120,34 @@ def _calls(srv, label, *, ack=None):
 WF = {"1": {"class_type": "X", "inputs": {}}}
 
 
+# ── 跟随跳转之后的答复(issue #8):urllib 直连的这条路(单独 vendor 的客户端、MCP → ComfyUI)──────
+def _redirecting(cloud, label, answer, location):
+    """POST 回 303;随后对跳转目标的 GET 回 answer(拿得到 POST 的 body)。"""
+    posted = {}
+
+    def handle(h, q, b):
+        if h.command == "POST":
+            posted.update(b)
+            return h.send_json(303, b"", extra={"Location": location})
+        return answer(h, posted)
+    cloud.behav[label] = cloud.behav["next"] = handle
+
+
+@pytest.mark.parametrize("location", ["/run", "/next"])
+@pytest.mark.parametrize("code,body", [(401, {}), (405, {}), (200, {"error": "bad request"})])
+def test_urllib_refusal_after_a_followed_redirect_is_unknown(cloud, location, code, body):
+    _redirecting(cloud, "run", lambda h, posted: h.send_json(code, body), location)
+    with pytest.raises(bc.SubmitUnknown) as e:
+        _client(cloud).submit(WF, job_id="keep-me")
+    assert e.value.job_id == "keep-me"
+
+
+def test_urllib_success_after_a_followed_redirect_is_a_success(cloud):
+    _redirecting(cloud, "run", lambda h, posted: h.send_json(200, {"id": posted["job_id"], "status": "queued"}), "/run")
+    assert _client(cloud).submit(WF, job_id="j1") == {"id": "j1", "status": "queued"}
+    assert [x["method"] for x in cloud.log] == ["POST", "GET"]
+
+
 # ── C2:提交结果未知要交还 job_id ────────────────────────────────────────────
 @pytest.mark.parametrize("mode", ["504", "500", "drop", "non_json", "429", "no_id"])
 def test_submit_unknown_hands_back_job_id(cloud, mode):

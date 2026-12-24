@@ -540,17 +540,29 @@ def test_redirect_hop_errors_are_marked_as_sent(net):
     assert e.value.kind == "proxy_auth" and e.value.sent is True
 
 
-def test_rejection_from_a_redirect_target_is_not_a_definite_refusal(net, monkeypatch, tmp_path):
-    net.origin.reply = lambda h, body: ((302, b"", {"Location": "/next"}) if h.command == "POST"
-                                        else (405, b"{}", {}))
+@pytest.mark.parametrize("redirect", [301, 302, 303])
+@pytest.mark.parametrize("location", ["/next", f"{BASE}-run.modal.run"])       # the second one is the same URL again
+@pytest.mark.parametrize("answer", [(401, b"{}", {}), (405, b"{}", {}), (200, b'{"error": "bad request"}', {})])
+def test_refusal_after_a_followed_redirect_is_unknown(net, monkeypatch, tmp_path, redirect, location, answer):
+    net.origin.reply = lambda h, body: ((redirect, b"", {"Location": location}) if h.command == "POST" else answer)
     client = _bridge(_cfg(vpn_a=net.proxy().endpoint), monkeypatch, tmp_path)
     with pytest.raises(bc.SubmitUnknown) as e:
         client.submit(WF, job_id="keep-me")
-    assert e.value.job_id == "keep-me"
-    net.origin.reply = lambda h, body: (422, b"{}", {})
+    assert e.value.job_id == "keep-me" and len(net.origin.requests) == 2
+    net.origin.reply = lambda h, body: answer if answer[0] != 405 else (422, b"{}", {})
     with pytest.raises(bc.BridgeError) as e:
         client.submit(WF, job_id="refused")
-    assert not isinstance(e.value, bc.SubmitUnknown), "a direct 4xx still means: not submitted"
+    assert not isinstance(e.value, bc.SubmitUnknown), "without a redirect it still means: not submitted"
+
+
+def test_success_after_a_followed_redirect_is_a_success(net, monkeypatch, tmp_path):
+    """Modal answers a long request with 303 and serves the result of the POST to the following GET."""
+    net.origin.reply = lambda h, body: (
+        (303, b"", {"Location": f"{BASE}-run.modal.run/?__modal_function_call_id=fc-1"}) if h.command == "POST"
+        else (200, b'{"id": "j1", "status": "queued"}', {}))
+    client = _bridge(_cfg(vpn_a=net.proxy().endpoint), monkeypatch, tmp_path)
+    assert client.submit(WF, job_id="j1") == {"id": "j1", "status": "queued"}
+    assert [r.path for r in net.origin.requests] == ["/", "/?__modal_function_call_id=fc-1"]
 
 
 def test_retry_on_a_reused_connection_is_not_reported_as_unsent(net):

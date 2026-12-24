@@ -450,14 +450,14 @@ def _http(cfg, method, url, headers, body, timeout, redirects, per_read=False):
         if result["spooled"] and os.name == "nt":            # an open file cannot be unlinked there
             with body:
                 body = io.BytesIO(body.read())
-        return result["status"], _Headers(result["headers"]), body, result["url"]
+        return result["status"], _Headers(result["headers"]), body, result["redirected"]
     finally:
         os.unlink(spool)
 
 
 class _UrlResponse:
-    def __init__(self, status, headers, body):
-        self.status, self.headers, self._body = status, headers, body
+    def __init__(self, status, headers, body, redirected):
+        self.status, self.headers, self._body, self.redirected = status, headers, body, redirected
         self.read = body.read
 
     def __enter__(self):
@@ -470,10 +470,11 @@ class _UrlResponse:
 def open_url(cfg, req, timeout):
     """urllib-style open for Modal endpoints: timeout per socket operation (large downloads may take
     longer), same-origin redirects only, HTTPError for >= 300,
-    URLError only when the request definitely was not sent (see bridge_client.never_sent)."""
+    URLError only when the request definitely was not sent (see bridge_client.never_sent).
+    The response and the HTTPError carry .redirected: they answer a followed redirect, not req itself."""
     try:
-        status, headers, body, url = _http(cfg, req.get_method(), req.full_url, dict(req.header_items()),
-                                      req.data, timeout, "same-origin", per_read=True)
+        status, headers, body, redirected = _http(cfg, req.get_method(), req.full_url, dict(req.header_items()),
+                                             req.data, timeout, "same-origin", per_read=True)
     except CommError as e:
         if e.kind == "redirect":
             raise ValueError(str(e)) from None
@@ -481,9 +482,10 @@ def open_url(cfg, req, timeout):
             raise
         raise urllib.error.URLError(NotSent(f"Tunnel connection failed: {e}")) from e
     if status >= 300:
-        # As with urllib, the URL is the final one: it differs from req's if a redirect was followed.
-        raise urllib.error.HTTPError(url, status, f"HTTP {status}", headers, body)
-    return _UrlResponse(status, headers, body)
+        error = urllib.error.HTTPError(req.full_url, status, f"HTTP {status}", headers, body)
+        error.redirected = redirected
+        raise error
+    return _UrlResponse(status, headers, body, redirected)
 
 
 class NotSent(OSError):
@@ -491,7 +493,7 @@ class NotSent(OSError):
 
 
 class _Response:
-    def __init__(self, status, headers, body, _url):
+    def __init__(self, status, headers, body, _redirected):
         self.status, self.headers, self._body = status, headers, body
 
     async def read(self):

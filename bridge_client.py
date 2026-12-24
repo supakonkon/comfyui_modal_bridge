@@ -58,7 +58,7 @@ class BridgeHTTPError(BridgeError):
         super().__init__(msg)
         self.status = status
         self.body = body
-        self.redirected = False      # True = 这个状态码来自跳转之后的地址,原请求已经到过服务端
+        self.redirected = False      # True = 跟随过跳转(目标可能还是同一个 URL),原请求已经到过服务端
 
 
 class SubmitUnknown(BridgeError):
@@ -160,6 +160,8 @@ def _assert_http_url(url: str) -> None:
 
 
 class _SameOriginRedirect(urllib.request.HTTPRedirectHandler):
+    followed = False                 # 每个 opener 一个实例(见 _open_http):这次请求跟随过跳转没有
+
     def http_error_302(self, req, fp, code, msg, headers):
         try:
             return super().http_error_302(req, fp, code, msg, headers)
@@ -181,7 +183,9 @@ class _SameOriginRedirect(urllib.request.HTTPRedirectHandler):
 
         if origin(req.full_url) != origin(newurl):
             raise ValueError("refusing cross-origin or HTTPS-downgrade redirect")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        self.followed = True
+        return new
 
 
 def _modal_comm():
@@ -203,6 +207,7 @@ def _is_modal_url(url: str) -> bool:
 
 
 def _open_http(req, timeout):
+    """打开 req。成功的响应与 HTTPError 都带 .redirected:True = 答复来自跳转目标,原请求已经到过服务端。"""
     _assert_http_url(req.full_url)
     if _is_modal_url(req.full_url):
         comm = _modal_comm()
@@ -210,7 +215,14 @@ def _open_http(req, timeout):
             # comm_cfg:BridgeClient 给同一个任务固定的那份 NAS 配置(= 路由),见 _pin_route
             return comm.open_url(getattr(req, "comm_cfg", None) or comm.load_nas_config(), req, timeout)
     # 保留默认 ProxyHandler(继承系统代理)，不修改进程全局 opener。
-    return urllib.request.build_opener(_SameOriginRedirect()).open(req, timeout=timeout)
+    redirect = _SameOriginRedirect()
+    try:
+        response = urllib.request.build_opener(redirect).open(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        e.redirected = redirect.followed
+        raise
+    response.redirected = redirect.followed
+    return response
 
 
 class BridgeClient:
@@ -252,7 +264,10 @@ class BridgeClient:
         return self._req(self._url(label), {**body, "auth_key": self.key}, timeout, retries)
 
     def _req(self, url: str, body: dict | None, timeout: int | None, retries: int = 1) -> dict:
-        """发一次请求(502/503/504 与网络错按 retries 重试),返回解析后的 JSON。
+        return self._send(url, body, timeout, retries)[0]
+
+    def _send(self, url: str, body: dict | None, timeout: int | None, retries: int) -> tuple:
+        """发一次请求(502/503/504 与网络错按 retries 重试),返回 (解析后的 JSON, 是否跟随过跳转)。
         HTTP 非 2xx 一律抛 BridgeHTTPError(带状态码与正文);网络错 / 超时 / 非 JSON 抛 BridgeError。"""
         data = json.dumps(body).encode() if body is not None else None
         job_id = (body.get("job_id") if body is not None
@@ -266,15 +281,14 @@ class BridgeClient:
             try:
                 self._pin_route(req, job_id)
                 with _open_http(req, timeout=timeout or self.timeout) as r:
-                    return json.loads(r.read().decode())
+                    return json.loads(r.read().decode()), r.redirected
             except urllib.error.HTTPError as e:
-                redirected = e.filename not in (None, url)
                 if e.code == 401:
                     err = BridgeHTTPError(
                         "401 unauthorized — bridge key 不对/缺失;"
                         "若 key 没变过,多半是云端版本 < 0.8.3(还不认 X-Bridge-Key 头),"
                         "在 Modal 面板重新部署一次即可", 401, _err_body(e)[0])
-                    err.redirected = redirected
+                    err.redirected = e.redirected
                     raise err from None
                 if e.code in (502, 503, 504) and attempt < retries:
                     last = BridgeError(f"transient {e.code}")
@@ -284,7 +298,7 @@ class BridgeClient:
                 body_obj, text = _err_body(e)
                 err = BridgeHTTPError(f"HTTP {e.code} {url.split('?', 1)[0]}: {text or '(无正文)'}",
                                       e.code, body_obj)
-                err.redirected = redirected
+                err.redirected = e.redirected
                 raise err from None
             except Exception as e:
                 last = e
@@ -314,7 +328,8 @@ class BridgeClient:
           · 没发出去:连接阶段就失败(DNS / 连接被拒 / 不可达 / TLS 握手 / 代理 CONNECT,判据见 never_sent)。
             请求没到云端,重试是安全的;**全部**尝试都是这一类 → 确定没提交。
           · 结果不确定:超时、读响应时断连、5xx / 408 / 429、非 JSON、缺 id、拒绝跟随的重定向 —— 请求可能
-            已经到了云端、spawn 了。重试(同一个 job_id,云端会回 duplicate,不会双跑)。
+            已经到了云端、spawn 了。跟随跳转(Modal 对耗时长的请求回 303)之后的 4xx 与 {"error"} 也算:那是
+            跳转目标的答复,原来的 POST 已经到过云端。重试(同一个 job_id,云端会回 duplicate,不会双跑)。
           · 确定拒收:401 / 其它 4xx / HTTP 200 + {"error"}。不重试。
         只要**之前**有过一次结果不确定的尝试,之后的确定拒收也抛 SubmitUnknown(附拒收原文):前一次
         可能已经 spawn 了,后一次的 401 / 404 说明不了前一次的结局。以前直接抛「确定没提交」,
@@ -335,10 +350,10 @@ class BridgeClient:
             if attempt:
                 time.sleep(delays[attempt - 1])
             try:
-                d = self._post("run", payload, retries=0)
+                d, redirected = self._send(self._url("run"), {**payload, "auth_key": self.key}, None, retries=0)
             except BridgeHTTPError as e:
                 # 4xx = 请求被拒、没有进到 spawn(408 / 429 除外:超时与限流不说明请求被处理了没有)。
-                # 跳转之后的 4xx 也除外:那是跳转目标的答复,原来的 POST 已经到过云端。
+                # 跳转之后的 4xx 也除外(见 docstring)。
                 if 400 <= e.status < 500 and e.status not in (408, 429) and not e.redirected:
                     # ⚠ 前缀 `/run:`:comfyagent 按它认「确定拒收」。以前是 "HTTP 422 https://…",
                     #   422 / 413 / 404 在那边全被当成结果未知(2026-10-05 深度 review 第二轮)。401 原样
@@ -353,10 +368,10 @@ class BridgeClient:
                     uncertain += 1
                 last = e
                 continue
-            if isinstance(d, dict) and "error" in d:
+            if isinstance(d, dict) and "error" in d and not redirected:
                 # 云端校验没过(job_id / workflow / delivery),确定没提交
                 self._raise_rejected(BridgeError(f"/run: {d['error']}"), job_id, uncertain)
-            if isinstance(d, dict) and d.get("id"):
+            if isinstance(d, dict) and d.get("id") and "error" not in d:
                 return d
             uncertain += 1
             last = BridgeError(f"/run 响应缺 id: {str(d)[:200]}")

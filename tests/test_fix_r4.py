@@ -91,6 +91,28 @@ def test_redirect_is_unknown_not_a_definite_rejection(cloud, monkeypatch):
     assert r["outcome"] == "unknown" and r["job_id"] == seen[0]["job_id"], r
 
 
+@pytest.mark.parametrize("code,body,extra", [(405, {"error": "x"}, None), (401, {"error": "x"}, _PLUGIN),
+                                             (200, {"error": "x"}, _PLUGIN)])
+def test_refusal_after_a_followed_redirect_is_unknown(cloud, monkeypatch, code, body, extra):
+    """POST 被 303 到**同一个** URL:GET 的拒绝 / 错误说明不了原来的 POST 有没有被受理。"""
+    r, seen = _mcp_submit(monkeypatch, cloud, lambda h, b: (
+        h.send_json(303, b"", extra={"Location": "/modal_bridge/submit"}) if h.command == "POST"
+        else h.send_json(code, body, extra=extra)))
+    assert r["outcome"] == "unknown" and r["job_id"] == seen[0]["job_id"], r
+
+
+def test_success_after_a_followed_redirect_is_accepted_by_job_id(cloud, monkeypatch):
+    posted = {}
+
+    def behaviour(h, b):
+        if h.command == "POST":
+            posted.update(b)
+            return h.send_json(303, b"", extra={"Location": "/modal_bridge/submit"})
+        return h.send_json(200, {"ok": True, "job_id": posted["job_id"]}, extra=_PLUGIN)
+    r, seen = _mcp_submit(monkeypatch, cloud, behaviour)
+    assert r == {"ok": True, "job_id": seen[0]["job_id"]}
+
+
 def test_plugin_answers_are_trusted_as_is(cloud, monkeypatch):
     # 插件判定的确定失败(5xx 也一样):原样给出,不能被改成 unknown
     r, _ = _mcp_submit(monkeypatch, cloud, lambda h, b: h.send_json(

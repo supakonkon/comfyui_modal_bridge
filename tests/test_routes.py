@@ -59,6 +59,19 @@ import comfyui_modal_bridge.routes                 # noqa: E402,F401  (import �
 _ROUTES = sys.modules["server"].PromptServer.instance.routes
 
 
+def _loopback_session(cfg, timeout=300):
+    """假云端是本机的明文 http,而通信子进程只接受 https + proxy(真实链路见 test_comm.py)。
+    路由测试验的是路由逻辑,这里换回普通 aiohttp session;路由仍须先解析出 VPN profile,否则照样拒绝。"""
+    import aiohttp
+    comm.resolve(cfg)
+    return aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout))
+
+
+comm = sys.modules["comfyui_modal_bridge.modal_comm"]
+real_session = comm.session
+comm.session = _loopback_session
+
+
 def _set_cfg(**over):
     """写一份隔离的 config(绝不碰用户真实文件 —— 路径已被 folder_paths 假模块改到临时目录)。"""
     base = {
@@ -69,6 +82,8 @@ def _set_cfg(**over):
         "comfy_api_key": "comfy-secret",
         "aigc_bypass_secret": "aigc-secret",
         "gpu_tier": "auto",
+        "communication_profiles": {"vpn-a": "127.0.0.1:9", "vpn-b": "127.0.0.1:10"},
+        "communication_profile": "vpn-a",
     }
     base.update(over)
     cfg_mod.save_config(base)

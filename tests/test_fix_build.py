@@ -31,6 +31,7 @@ sys.path.insert(0, str(ROOT))
 
 import health_client  # noqa: E402
 import local_nodes  # noqa: E402
+import modal_comm  # noqa: E402
 import modal_volume  # noqa: E402
 import model_deps  # noqa: E402
 import node_sync  # noqa: E402
@@ -785,18 +786,19 @@ def deploy_env(baked, tmp_path, monkeypatch):
     import config as cfg_mod
     import deploy
     monkeypatch.setattr(cfg_mod, "_config_path", lambda: tmp_path / "cfg" / "config.json")
-    monkeypatch.setitem(sys.modules, "modal", types.SimpleNamespace(__version__="0.0-test"))
+    monkeypatch.setattr(deploy.modal_comm, "available", lambda: True)
+    monkeypatch.setattr(deploy.modal_comm, "sdk_version", lambda: "0.0-test")
     monkeypatch.setattr(node_sync, "detect_local_comfyui_version", lambda: "")
     monkeypatch.setattr(node_sync, "list_comfyui_tags", lambda *a, **k: [])
     events = {"cmds": [], "recorded": [], "rc": {"deploy": 0, "secret": 0},
               "reqs": ["dep==1"], "fetch": None}
 
-    def fake_run(cmd, **kw):
+    def fake_run(cfg, cmd, **kw):
         kind = "secret" if "secret-upsert" in cmd else "deploy" if "deploy" in cmd else "other"
         # 写 Secret 的那一刻,config 里必须已经有这把 key(契约 C16)
         events["cmds"].append((kind, list(cmd), dict(cfg_mod.load_config())))
-        return types.SimpleNamespace(returncode=events["rc"].get(kind, 0))
-    monkeypatch.setattr(deploy.subprocess, "run", fake_run)
+        return events["rc"].get(kind, 0)
+    monkeypatch.setattr(deploy.modal_comm, "run_cli", fake_run)
 
     def fetch(cfg, timeout=20):
         events["fetch_cfg"] = dict(cfg)
@@ -918,14 +920,18 @@ def cli_env(baked, tmp_path, monkeypatch):
         return types.SimpleNamespace(returncode=0, stdout="", stderr="")
     monkeypatch.setattr(subprocess, "run", run)
 
-    class P:
-        def __init__(self, cmd, **kw):
-            ev["deploy_env"] = kw.get("env")
-            self.stdout = io.StringIO(ev["deploy_out"])
+    def no_popen(cmd, *a, **kw):
+        raise AssertionError(f"modal CLI 必须经通信子进程,不能直接起: {cmd}")
+    monkeypatch.setattr(subprocess, "Popen", no_popen)
 
-        def wait(self):
-            return ev["deploy_rc"]
-    monkeypatch.setattr(subprocess, "Popen", P)
+    def run_cli(cfg, cmd, cwd=None, env=None, on_line=None):
+        if "secret-upsert" in cmd:
+            return run(cmd, env=env).returncode
+        ev["deploy_env"], ev["deploy_cfg"] = env, dict(cfg)
+        for line in io.StringIO(ev["deploy_out"]):
+            on_line(line)
+        return ev["deploy_rc"]
+    monkeypatch.setattr(modal_comm, "run_cli", run_cli)
 
     def go(**over):
         args = types.SimpleNamespace(app_name="comfyui-bridge", comfyui_tag=None, gpu=None, cheap_gpu=None,

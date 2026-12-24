@@ -782,6 +782,9 @@ class RecoveryTest(unittest.TestCase):
         health["runtime_id"] = runtime_identity(health)
         self.assertEqual(self.client.expected_runtime(cfg), health)
         self.assertEqual(self.client.expected_runtime(dict(cfg, gpu_tier="top")), health)
+        # The VPN selection never requires a redeploy.
+        self.assertEqual(self.client.expected_runtime(dict(
+            cfg, communication_profile="vpn-b", communication_profiles={"vpn-b": "proxy.example:8888"})), health)
         self.assertNotEqual(self.client.expected_runtime(dict(cfg, modal_volume_name="other"))["runtime_id"],
                             health["runtime_id"])
         calls = []
@@ -863,8 +866,9 @@ class RecoveryTest(unittest.TestCase):
             return object()
         sdk = types.SimpleNamespace(Function=types.SimpleNamespace(from_name=from_name),
                                     Volume=types.SimpleNamespace(from_name=volume))
-        with patch.dict(sys.modules, {"modal": sdk}):
+        with patch.object(self.client.modal_comm, "sdk", return_value=sdk) as opened:
             client = self.client.Client(cfg)
+            opened.assert_called_once_with(cfg)       # one route for the whole job
             self.assertEqual(calls, [])
             r = request()
             r["runtime_version"] = client.health["runtime_id"]
@@ -987,6 +991,20 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(calls, ["status", "ack"])
         self.assertEqual(got.tobytes(), self.arr.tobytes())
         self.assertEqual(self.cache.lookup(self.jid)["status"], "received")
+
+    def test_explicit_cancel_uses_the_existing_job_and_never_submits(self):
+        test = self
+        calls = []
+        class FakeClient(self.client.Client):
+            def __init__(self, cfg=None, recovery=False):
+                test.assertTrue(recovery)
+                self.remote_identity = test.remote
+            def call(self, action, identity=None, **kwargs):
+                calls.append((action, identity))
+                return {"status": "cancelled"}
+        self.assertEqual(FakeClient.cancel(self.jid, {}), {"status": "cancelled"})
+        self.assertEqual(calls, [("cancel", {"job_id": self.jid, "digest": self.dg})])
+        self.assertEqual(self.cache.lookup(self.jid)["status"], "cancelled")
 
     def test_unknown_recovery_is_observation_only(self):
         test = self

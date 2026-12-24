@@ -68,7 +68,7 @@ def _isolate(monkeypatch, tmp_path):
         raise RuntimeError("测试:/health 不可达")
     monkeypatch.setattr(modal_client, "list_nodes", fake_list_nodes)
 
-    async def fake_run(resp, cmd, cwd, env):
+    async def fake_run(resp, cmd, cwd, env, cfg):
         # Secret 现在走合并语义的 `node_sync.py secret-upsert`(C16),老的是 `modal secret create`
         kind = "secret" if ("secret" in cmd or "secret-upsert" in cmd) else "deploy" if "deploy" in cmd else \
             "compat" if "node_compat_check.py" in cmd else "?"
@@ -240,7 +240,7 @@ def test_check_nodes_and_list_nodes_flag_unchecked_cloud(monkeypatch):
 
 
 def _deployed_baked(rec_list):
-    async def fake_run(resp, cmd, cwd, env):
+    async def fake_run(resp, cmd, cwd, env, cfg):
         if "deploy" in cmd:
             rec_list.append(sorted(n["name"] for n in node_sync.read_baked_nodes()))
         return 0

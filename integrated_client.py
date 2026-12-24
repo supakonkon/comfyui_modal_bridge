@@ -10,9 +10,11 @@ import time
 import uuid
 
 from . import config, local_nodes, modal_comm, modal_volume
-from .integrated_cache import LocalCache
+from .integrated_cache import LocalCache, TERMINAL
+from .modal_comm import jobs as job_routes
 from .modal_app.generation_contract import digest, request_digest, required_models, SNAPREF_FILES, SOCKETS, STYLE_ASSET, runtime_identity
 from .modal_app.tensor_codec import identify, encode_raw
+from .private_json import atomic_write_json
 
 HERE = Path(__file__).resolve().parent
 SOURCES = ("generation_contract", "tensor_codec", "integrated_control", "gpu_runtime", "integrated_service")
@@ -168,6 +170,18 @@ class Client:
         self.remote_identity = {"app": app, "workspace": self.cfg.get("modal_workspace", ""),
                                 "volume": self.health["transfer_volume"]}
 
+    def _pin_route(self, jid):
+        """Remember this job's route for a later cancel. Local only: never part of the request or its digest."""
+        if self.cfg.get(modal_comm.PROFILE_KEY):    # without a selection nothing can be sent anyway
+            job_routes.pin(config._config_path().parent / job_routes.FILE_NAME, jid, self.cfg, atomic_write_json)
+
+    def _finish_route(self, jid, dg):
+        try:
+            if self.cache.status(jid, dg) in TERMINAL:
+                job_routes.finish(config._config_path().parent / job_routes.FILE_NAME, jid, atomic_write_json)
+        except Exception as exc:
+            print("[modal_bridge] job route cleanup deferred:", type(exc).__name__, flush=True)
+
     def call(self, action, identity=None, **kwargs):
         data = dict(identity or {}, **kwargs)
         result = self.control.remote(action, data)
@@ -294,13 +308,16 @@ class Client:
         cache.status(jid, dg, state)
         if state in ("queued", "running", "completed", "received") or remote.get("call_id"):
             client._record_acceptance(jid, dg, job["history"], accepted)
-        if state in ("completed", "received"):
-            return client._receive(jid, dg, remote)
+        try:
+            if state in ("completed", "received"):
+                return client._receive(jid, dg, remote)
+        finally:
+            client._finish_route(jid, dg)
         raise RuntimeError("Existing job " + jid + " is " + state + "; recovery never submits GPU work")
 
     @classmethod
     def cancel(cls, jid, cfg=None):
-        """Explicitly cancel an existing job on the currently selected route. Never submits."""
+        """Cancel an existing job on cfg's route (chosen by routes._cancel). Never submits."""
         cache = LocalCache(config._config_path().parent / "integrated")
         job = cache.lookup(jid)
         client = cls(cfg, recovery=True)
@@ -344,6 +361,7 @@ class Client:
             except Exception:
                 pass
             return result
+        self._pin_route(jid)        # before anything is sent for this job
         def report(stage, detail=None):
             throw_exception_if_processing_interrupted()
             if progress:
@@ -487,6 +505,8 @@ class Client:
                     # local pins if the coordinator outcome is uncertain.
                     pass
             raise
+        finally:
+            self._finish_route(jid, dg)
 
 
 def encode_inputs(values, cache):

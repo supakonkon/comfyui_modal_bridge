@@ -36,6 +36,8 @@ const I18N = {
   "dlg.comm.title":   { zh: "通信モード", en: "Communication mode" },
   "comm.recover":     { zh: "任务 {job} 原来的通信模式不可用:{msg}\n\n改用当前选中的「{mode}」继续找回这个任务吗?(不会重新提交)",
                         en: "The original communication mode of job {job} is unavailable: {msg}\n\nContinue recovering this job through the selected mode \"{mode}\"? (It is not resubmitted.)" },
+  "comm.recover_cancel": { zh: "任务 {job} 原来的通信模式不可用,取消请求没有送达:{msg}\n\n改用当前选中的「{mode}」取消这个任务吗?",
+                        en: "The original communication mode of job {job} is unavailable, so the cancel was not delivered: {msg}\n\nCancel this job through the selected mode \"{mode}\"?" },
   "dlg.title":        { zh: "☁️ 部署到 Modal", en: "☁️ Deploy to Modal" },
   "dlg.intro":        { zh: "全程在 ComfyUI 里完成,不用开终端。需要 Modal token(免费注册,每月送 $30):",
                         en: "All inside ComfyUI, no terminal. Needs a Modal token (free signup, $30/month free):" },
@@ -1571,17 +1573,25 @@ function noteRunning(rec, pData) {
 // job 执行失败的响应也带 error,但同时有 status:"failed" —— 那是终态,如实返回,不当瞬态。
 // 任务固定在提交时的 VPN 上。那条路走不通、而用户已在 Setup 里改选了别的通信模式时,后端带 recovery_profile:
 // 问一次用户,同意才用当前选中的模式继续观察**同一个** job(后端随之改挂,从不重新提交);绝不自动切换。
+// 同意过、但那次恢复没看清任务(网络错 / 401 / 查不到)时,后端不会改挂:之后的轮询按已同意的继续试,不再重复询问。
 const _recoveryAsked = new Set();
+const _recoveryAgreed = new Set();
 async function probeJobStatus(jobId, recovery = false) {
   try {
     const r = await bridgeFetch(`/modal_bridge/poll?job_id=${encodeURIComponent(jobId)}${recovery ? "&recovery=1" : ""}`,
                                 { background: true });
     const d = await r.json().catch(() => ({}));
     const alt = !recovery && d && d.recovery_profile;
-    if (alt && !_recoveryAsked.has(`${jobId}\n${alt}`)) {
-      _recoveryAsked.add(`${jobId}\n${alt}`);
-      if (confirm(t("comm.recover", { job: jobId.slice(0, 8), mode: alt, msg: d.error || "" }))) {
-        return await probeJobStatus(jobId, true);
+    const key = `${jobId}\n${alt}`;
+    if (alt && (_recoveryAgreed.has(key) || !_recoveryAsked.has(key))) {
+      const agreed = _recoveryAgreed.has(key)
+        || confirm(t("comm.recover", { job: jobId.slice(0, 8), mode: alt, msg: d.error || "" }));
+      _recoveryAsked.add(key);
+      if (agreed) {
+        const probe = await probeJobStatus(jobId, true);
+        if (probe.transient || probe.status === "auth_failed" || probe.status === "not_found") _recoveryAgreed.add(key);
+        else _recoveryAgreed.delete(key);
+        return probe;
       }
     }
     if (!r.ok || !d || typeof d.status !== "string" || !d.status) {
@@ -1812,14 +1822,23 @@ async function requestCancel(jobId, ctx, wfName = null, aliveStatus = null, opts
     alert(t("cancel.failed_msg", { msg }) + (keepTracking ? cancelRetryHint(ctx) : ""));
     return false;
   };
-  let d;
-  try {
+  const send = async (extra) => {
     const r = await bridgeFetch("/modal_bridge/cancel", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ job_id: jobId }),
+      body: JSON.stringify({ job_id: jobId, ...extra }),
     });
-    d = await r.json().catch(() => ({}));
+    return [r, await r.json().catch(() => ({}))];
+  };
+  let d;
+  try {
+    let r;
+    [r, d] = await send({});
+    // 取消走任务固定的 VPN。那条路不可用、而用户已改选了别的通信模式时问一次,同意才改用它取消(同 probeJobStatus)。
+    if (d.recovery_profile && confirm(t("comm.recover_cancel",
+        { job: jobId.slice(0, 8), mode: d.recovery_profile, msg: d.error || "" }))) {
+      [r, d] = await send({ recovery: true });
+    }
     // ⚠ 「查无此 job」必须先于错误分支判。云端 0.8.42 起对不存在的 job 回
     //   {status:"not_found", error:"job not found"} —— 带 error 字段,会掉进下面的
     //   「取消失败」里,弹出「云端可能仍在运行并继续计费,请到 Modal 控制台确认」。

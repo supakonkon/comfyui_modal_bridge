@@ -19,6 +19,7 @@ from pathlib import Path
 
 from aiohttp import web
 
+from . import bridge_client
 from . import categories
 from . import config as cfg_mod
 from . import contract
@@ -755,12 +756,24 @@ _TAIL_ON_FAIL = 40
 
 
 def _job_routes_path() -> Path:
-    return cfg_mod._config_path().parent / "communication_jobs.json"
+    return cfg_mod._config_path().parent / job_routes.FILE_NAME
 
 
 def _job_cfg(job_id: str, cfg: dict) -> dict:
     """这个任务提交时固定的 VPN 路由(没有记录的任务用当前选择),见 modal_comm/jobs.py。"""
     return job_routes.config_for(_job_routes_path(), job_id, cfg)
+
+
+# 云端 /status 确实认出了这个任务的状态。not_found / auth_failed / unknown 都不算。
+_JOB_SEEN = tuple(s for s in bridge_client._KNOWN_STATUSES if s != "not_found")
+
+
+def _route_done(job_id: str) -> None:
+    """看到任务的终态后标记它的路由记录(之后可被清理)。只是整理,失败不影响已拿到的结果。"""
+    try:
+        job_routes.finish(_job_routes_path(), job_id, atomic_write_json)
+    except Exception as e:
+        print(f"[modal_bridge] job route cleanup deferred: {type(e).__name__}")
 
 
 def _recovery_profile(exc: Exception, used: dict, current: dict) -> str | None:
@@ -1489,7 +1502,7 @@ def _runtime_error(exc: Exception) -> str:
 
 
 def _cancel_integrated(job_id: str, cfg: dict) -> dict | None:
-    """标准 Queue 任务的显式取消,走当前选中的路由。不是本机的 integrated 任务返回 None。"""
+    """标准 Queue 任务的取消,走 cfg 里的路由。不是本机的 integrated 任务返回 None。"""
     if not re.fullmatch(r"[0-9a-f]{64}", job_id):
         return None
     from .integrated_client import Client, LocalCache
@@ -1741,7 +1754,7 @@ def _setup_routes():
         cfg = current = cfg_mod.load_config()
         url = modal_client._endpoint(cfg["modal_endpoint_base"], "status")
         # recovery=1:明确的恢复操作,按**当前选中**的 profile 观察同一个 job_id(原来的 VPN 可能已经不可用);
-        # 查通之后任务改挂到这条路由。只观察,从不提交。
+        # **确实看到了这个任务**才改挂到这条路由(401 / 5xx / not_found 都不改)。只观察,从不提交。
         recovery = request.query.get("recovery") == "1"
         try:
             if not recovery:
@@ -1761,8 +1774,11 @@ def _setup_routes():
                                 "error": await _cloud_error_text(r) or f"云端 /status 返回 HTTP {r.status}"}
                     else:
                         data = await r.json(content_type=None)
-            if recovery and contract.is_safe_job_id(job_id):
+            seen = isinstance(data, dict) and data.get("status") in _JOB_SEEN and data.get("id", job_id) == job_id
+            if recovery and seen and contract.is_safe_job_id(job_id):
                 await asyncio.to_thread(job_routes.pin, _job_routes_path(), job_id, cfg, atomic_write_json)
+            if seen and data["status"] in ("completed", "failed", "cancelled"):
+                await asyncio.to_thread(_route_done, job_id)
         except Exception as e:
             return web.json_response({"error": str(e), "kind": getattr(e, "kind", None),
                                       "recovery_profile": _recovery_profile(e, cfg, current)}, status=502)
@@ -2577,20 +2593,26 @@ def _setup_routes():
         job_id = body.get("job_id")
         if not job_id or not isinstance(job_id, str):
             return web.json_response({"error": "job_id (string) required"}, status=400)
-        cfg = cfg_mod.load_config()
+        cfg = current = cfg_mod.load_config()
         try:
+            # 两种任务一样:走任务自己的路由;只有 recovery:true(明确恢复,同 /poll)才用当前选中的 profile。
+            if body.get("recovery") is not True:
+                cfg = await asyncio.to_thread(_job_cfg, job_id, cfg)
             integrated = await asyncio.to_thread(_cancel_integrated, job_id, cfg)
             if integrated is not None:
                 done = integrated["status"] in ("cancelled", "failed", "completed", "received", "not_found")
+                if done and integrated["status"] != "not_found":
+                    await asyncio.to_thread(_route_done, job_id)
                 return web.json_response({**integrated, "ok": done, "still_billing": not done})
-            if body.get("recovery") is not True:        # 同 /poll:明确恢复时才改用当前选中的 profile
-                cfg = await asyncio.to_thread(_job_cfg, job_id, cfg)
             async with modal_comm.session(cfg, timeout=15) as session:
                 result = await modal_client.cancel(session, cfg, job_id)
         except Exception as e:
             # 取消请求没送到 / 没回来,或云端回了 401 / 非 2xx / 非 JSON(modal_client.cancel 一律抛错):
             # 取消结果未知,云端可能还在跑、还在计费(契约 C2)。
-            return web.json_response({"ok": False, "still_billing": True, "error": str(e)}, status=502)
+            # recovery_profile:固定的路由走不通、而另一条可用 —— 前端据此询问,同意才带 recovery 再取消一次。
+            return web.json_response({"ok": False, "still_billing": True, "error": str(e),
+                                      "kind": getattr(e, "kind", None),
+                                      "recovery_profile": _recovery_profile(e, cfg, current)}, status=502)
         if not isinstance(result, dict):
             return web.json_response({"ok": False, "still_billing": True,
                                       "error": f"云端 /cancel 返回了无法识别的内容: {str(result)[:200]}"})
@@ -2604,6 +2626,8 @@ def _setup_routes():
             print(f"[modal_bridge] cancel job {job_id} FAILED: {result['error']}")
         else:
             print(f"[modal_bridge] cancelled job {job_id}: {result}")
+            if result.get("status") in ("completed", "failed", "cancelled"):
+                await asyncio.to_thread(_route_done, job_id)
         return web.json_response({**result, "ok": not still_billing, "still_billing": still_billing})
 
     # -------- 健康检查(代理一下 Modal 那边的)--------

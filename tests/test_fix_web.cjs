@@ -73,18 +73,27 @@ test("Integrated Generate keeps ComfyUI's native progress presentation", () => {
   assert.doesNotMatch(nodeSource, /modal_bridge\.integrated_progress/);
 });
 
+// innerHTML 里的 <input>(通信模式的单选用)
+function parseInputs(html) {
+  const text = (v) => v.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"').replaceAll("&amp;", "&");
+  return [...html.matchAll(/<input type="\w+" name="([^"]*)" value="([^"]*)"( checked)?/g)]
+    .map(([, name, value, checked]) => ({ name, value: text(value), checked: !!checked }));
+}
+
 // 假 DOM:够 newProgress / 部署面板用。querySelector 按选择器缓存同一个假元素。
 function domEl(tag = "div") {
   const el = {
     tag, style: {}, children: [], textContent: "", title: "", value: "", placeholder: "",
     disabled: false, dataset: {}, options: [], removed: false,
     _kids: {}, _all: {}, _html: "",
-    set innerHTML(v) { this._html = v; },
+    set innerHTML(v) { this._html = v; this._inputs = null; },   // 重写 innerHTML = 换了一批元素
     get innerHTML() { return this._html; },
     appendChild(c) { this.children.push(c); return c; },
     addEventListener() {},
     querySelector(sel) { return (this._kids[sel] ||= domEl("q:" + sel)); },
-    querySelectorAll(sel) { return this._all[sel] || []; },
+    querySelectorAll(sel) {
+      return sel === "input" ? (this._inputs ||= parseInputs(this._html)) : this._all[sel] || [];
+    },
     remove() { this.removed = true; },
     getBoundingClientRect() { return { top: 0, right: 0 }; },
   };
@@ -1356,6 +1365,42 @@ test("F-P3-8 dep.fail 如实描述:不再说『云端保持原样』,提到 Secr
 const COMM_CFG = { modal_workspace: "ws", modal_token_id: "ak-1", has_token_secret: true,
                    communication_profiles: ["vpn-a", "vpn-<b>"], communication_profile: "vpn-a" };
 
+const commRadios = (d) => d.q("#mb-dep-comm").querySelectorAll("input");
+const checkedMode = (d) => commRadios(d).filter((r) => r.checked).map((r) => r.value).join();
+// 像浏览器那样点一个单选:先选中并触发 click,选择真的变了才有 change
+function pickMode(d, value) {
+  const el = d.q("#mb-dep-comm");
+  const target = commRadios(d).find((r) => r.value === value);
+  const changed = !target.checked;
+  for (const r of commRadios(d)) r.checked = r === target;
+  if (el.onclick) el.onclick({ target });
+  if (changed) el.onchange({ target });
+}
+// 每次保存都等测试放行:saves[i].resolve(true / false);resolve("lost") = 写进去了但响应丢了
+async function commDialog(routes = {}) {
+  const cfg = { ...COMM_CFG, communication_profiles: ["vpn-a", "vpn-b", "vpn-c"] };
+  const saves = Array.from({ length: 4 }, deferred);
+  const sent = [];
+  let d = null;
+  d = await openDialog({
+    "/modal_bridge/version": json(200, { reachable: false }),
+    ...routes,
+    "/modal_bridge/config": async (o) => {
+      if (!o || o.method !== "POST") {
+        const now = json(200, { ...cfg });
+        if (d && d.holdRead) await d.holdRead;
+        return now;
+      }
+      const name = JSON.parse(o.body).communication_profile;
+      const result = await saves[sent.push(name) - 1].p;
+      if (result) cfg.communication_profile = name;
+      if (result === "lost") throw new Error("connection reset");
+      return result ? json(200, {}) : json(400, { error: "refused" });
+    },
+  });
+  return Object.assign(d, { cfg, saves, sent });
+}
+
 test("Setup lists only registered communication modes, above everything else, with one selected", async () => {
   const d = await openDialog({ "/modal_bridge/config": json(200, COMM_CFG),
                                "/modal_bridge/version": json(200, { reachable: false }) });
@@ -1400,6 +1445,153 @@ test("choosing a mode saves only that field; a failed save restores the effectiv
   fail = true;
   d.q("#mb-dep-comm").onchange({ target: { value: "vpn-a" } });
   await ticks(10);
-  assert.match(d.q("#mb-dep-comm").innerHTML, /value="vpn-&lt;b&gt;" checked/, "back to what is really saved");
+  assert.equal(checkedMode(d), "vpn-<b>", "back to what is really saved");
   assert(d.q("#mb-dep-status").textContent.includes("set.save_failed"));
+});
+
+test("two quick changes, only the first save fails: the last saved mode is shown, the old error goes, radios stay", async () => {
+  const d = await commDialog();
+  const before = [...commRadios(d)];
+  pickMode(d, "vpn-b");
+  pickMode(d, "vpn-c");
+  d.saves[0].resolve(false);
+  await ticks();
+  assert.equal(checkedMode(d), "vpn-c", "a pending newer choice must not be reverted");
+  assert(d.q("#mb-dep-status").textContent.includes("set.save_failed"));
+  d.saves[1].resolve(true);
+  await ticks();
+  assert.deepEqual(d.sent, ["vpn-b", "vpn-c"]);
+  assert.equal(checkedMode(d), d.cfg.communication_profile);
+  assert.equal(checkedMode(d), "vpn-c");
+  assert.equal(d.q("#mb-dep-status").textContent, "");
+  assert(commRadios(d).every((r, i) => r === before[i]), "rebuilding the radios loses the keyboard focus");
+});
+
+test("two quick changes, only the last save fails: back to the first one, with the error, radios stay", async () => {
+  const d = await commDialog();
+  const before = [...commRadios(d)];
+  pickMode(d, "vpn-b");
+  pickMode(d, "vpn-c");
+  d.saves[0].resolve(true);
+  d.saves[1].resolve(false);
+  await ticks(20);
+  assert.equal(d.cfg.communication_profile, "vpn-b");
+  assert.equal(checkedMode(d), "vpn-b");
+  assert(d.q("#mb-dep-status").textContent.includes("set.save_failed"));
+  assert(commRadios(d).every((r, i) => r === before[i]), "rebuilding the radios loses the keyboard focus");
+});
+
+test("a successful save removes only the communication mode's own error", async () => {
+  for (const when of ["before", "after"]) {
+    const d = await commDialog();
+    const status = d.q("#mb-dep-status");
+    const other = () => { status.textContent = "✗ deploy broke"; status.style.color = "red"; };
+    if (when === "before") other();
+    pickMode(d, "vpn-b");
+    d.saves[0].resolve(false);
+    await ticks();
+    assert(status.textContent.includes("set.save_failed"));
+    if (when === "after") other();
+    pickMode(d, "vpn-c");
+    d.saves[1].resolve(true);
+    await ticks();
+    assert.equal(status.textContent, "✗ deploy broke", when);
+    assert.equal(status.style.color, "red", when);
+  }
+});
+
+test("the shown mode follows what was really saved: late config read, lost response", async () => {
+  const late = await commDialog();
+  const read = deferred();
+  late.holdRead = read.p;
+  await late.sb.openDeployDialog();        // reads the config while vpn-a is still selected
+  await ticks();
+  pickMode(late, "vpn-b");
+  late.saves[0].resolve(true);
+  await ticks();
+  read.resolve();
+  await ticks();
+  assert.equal(checkedMode(late), "vpn-b", "an outdated read must not replace a newer save");
+
+  const lost = await commDialog();
+  pickMode(lost, "vpn-b");
+  lost.saves[0].resolve("lost");
+  await ticks(20);
+  assert.equal(lost.cfg.communication_profile, "vpn-b");
+  assert.equal(checkedMode(lost), "vpn-b");
+  assert.equal(lost.q("#mb-dep-status").textContent, "");
+});
+
+test("everything in Setup that talks to Modal waits for the save and does not start if it failed", async () => {
+  const OPS = {
+    deploy: ["#mb-dep-go", "#mb-dep-status"],
+    health: ["#mb-dep-test", "#mb-dep-status"],
+    list_nodes: ["#mb-nodes-load", "#mb-nodes-status"],
+    sync_nodes: ["#mb-nodes-prune", "#mb-nodes-status"],
+    version: [null, "#mb-dep-status"],       // reopening the dialog refreshes the version banner
+  };
+  for (const [name, [button, status]] of Object.entries(OPS)) {
+    for (const saved of [true, false]) {
+      const label = `${name}, saved=${saved}`;
+      const calls = [];
+      const hit = (call, body) => () => { calls.push(call); return body; };
+      const d = await commDialog({
+        "/modal_bridge/version": hit("version", json(200, { reachable: false })),
+        "/modal_bridge/health": hit("health", json(200, { ok: false, error: "x" })),
+        "/modal_bridge/list_nodes": hit("list_nodes", json(200, { ok: true, source: "modal", nodes: [{ name: "a", url: "u", commit: "c" }] })),
+        "/modal_bridge/list_local_nodes": hit("list_local_nodes", json(200, { ok: true, nodes: [] })),
+        "stream:/modal_bridge/deploy": hit("deploy", 0),
+        "stream:/modal_bridge/sync_nodes": hit("sync_nodes", 0),
+      });
+      d.sb.confirm = () => true;
+      d.q("#mb-dep-ws").value = "ws";
+      d.q("#mb-dep-id").value = "ak-1";
+      d.q("#mb-dep-secret").value = d.q("#mb-dep-comfy").value = "";
+      if (name === "sync_nodes") {
+        await d.q("#mb-nodes-load").onclick();
+        d.panel._all[".mb-node-cb:checked"] = [{ dataset: { i: "0" } }];
+      }
+      const start = () => (button ? d.q(button).onclick() : d.sb.openDeployDialog());
+      calls.length = 0;
+
+      pickMode(d, "vpn-b");
+      const running = start();
+      await ticks();
+      assert.deepEqual(calls, [], `${label}: started before the mode was saved`);
+      d.saves[0].resolve(saved);
+      await running;
+      await ticks(20);
+      if (saved) {
+        assert.equal(calls[0], name, label);
+        continue;
+      }
+      assert.deepEqual(calls, [], `${label}: started although the mode was not saved`);
+      assert(d.q(status).textContent.includes("set.save_failed"), label);
+      if (button) assert.equal(d.q(button).disabled, false, label);
+      await start();
+      await ticks();
+      assert.deepEqual(calls, [], `${label}: the failure is still unresolved`);
+
+      pickMode(d, "vpn-a");                  // confirm the mode that is still in effect: no change event
+      d.saves[1].resolve(true);
+      await ticks();
+      assert.deepEqual(d.sent, ["vpn-b", "vpn-a"], label);
+      assert(!d.q(status).textContent.includes("set.save_failed"), label);
+      await start();
+      await ticks(20);
+      assert.equal(calls[0], name, label);
+    }
+  }
+});
+
+test("the heading is 通信モード in Japanese and Communication mode in English; other texts stay English in Japanese", () => {
+  const show = (setting, browser) => {
+    const sb = { app: { ui: { settings: { getSettingValue: () => setting } } }, navigator: { language: browser } };
+    vm.createContext(sb);
+    vm.runInContext(between("function _locale()", "const sleep =") + "\nthis.tt = t;", sb);
+    return [sb.tt("dlg.comm.title"), sb.tt("dlg.grp.conn")];
+  };
+  assert.deepEqual(show("ja", "en"), ["通信モード", "Connection"]);
+  assert.deepEqual(show(undefined, "ja-JP"), ["通信モード", "Connection"]);
+  assert.deepEqual(show("en", "ja-JP"), ["Communication mode", "Connection"]);
 });

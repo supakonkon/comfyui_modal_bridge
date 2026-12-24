@@ -24,16 +24,16 @@ const err = (...a) => console.error("[modal_bridge]", ...a);
 function _locale() {
   try {
     const v = app.ui?.settings?.getSettingValue?.("Comfy.Locale");
-    if (typeof v === "string" && v) return v.toLowerCase().startsWith("zh") ? "zh" : "en";
-    return (navigator.language || "en").toLowerCase().startsWith("zh") ? "zh" : "en";
+    const lang = ((typeof v === "string" && v) || navigator.language || "en").toLowerCase();
+    return lang.startsWith("zh") ? "zh" : lang.startsWith("ja") ? "ja" : "en";
   } catch (e) { return "en"; }
 }
 // =====================================================================
-// i18n 字典 —— 所有用户可见文案的 zh/en。新增文案在此加一条,代码里用 t("key")。
+// i18n 字典 —— 所有用户可见文案的 zh/en(个别条目另有 ja;没有 ja 的在日语下显示 en)。新增文案在此加一条,代码里用 t("key")。
 // =====================================================================
 const I18N = {
   // —— Setup 部署对话框 ——
-  "dlg.comm.title":   { zh: "通信モード", en: "Communication mode" },
+  "dlg.comm.title":   { zh: "通信モード", ja: "通信モード", en: "Communication mode" },
   "comm.recover":     { zh: "任务 {job} 原来的通信模式不可用:{msg}\n\n改用当前选中的「{mode}」继续找回这个任务吗?(不会重新提交)",
                         en: "The original communication mode of job {job} is unavailable: {msg}\n\nContinue recovering this job through the selected mode \"{mode}\"? (It is not resubmitted.)" },
   "comm.recover_cancel": { zh: "任务 {job} 原来的通信模式不可用,取消请求没有送达:{msg}\n\n改用当前选中的「{mode}」取消这个任务吗?",
@@ -806,7 +806,7 @@ async function checkNodesOnModal(prompt) {
 
 // English presentation of local Bridge progress. Raw API streams are unchanged.
 function mbEnglishProgress(line) {
-  if (_locale() !== "en" || typeof line !== "string" || /^\s*__/.test(line)) return line;
+  if (_locale() === "zh" || typeof line !== "string" || /^\s*__/.test(line)) return line;
   const rules = [
     [/Modal 一键部署/g, "Modal deployment"],
     [/modal 包已就绪/g, "Modal package ready"],
@@ -3161,11 +3161,9 @@ async function openDeployDialog() {
   // 缓存的对话框:语言没变才复用;语言变了则销毁重建(否则文案停在旧语言)
   if (deployDialogEl && _dialogLang === _locale()) {
     deployDialogEl.style.display = "flex";
-    refreshVerBanner(deployDialogEl.querySelector("div"));  // 重开时刷新版本徽标
     // 重开时也重新拉 /config:对话框缓存着第一次打开时的 cfg,部署过一次之后 has_token_secret、
     // AIGC 字段都还是旧值(2026-10-05 深度 review F-P3-4)。不重建 DOM —— 部署可能正在跑、日志在里面。
-    const dlg = deployDialogEl;
-    fetchConfig().then((c) => { if (dlg._applyCfg) dlg._applyCfg(c); });
+    deployDialogEl._reopened?.();   // 版本徽标也在这里刷新
     return;
   }
   if (deployDialogEl) { deployDialogEl.remove(); deployDialogEl = null; }  // 语言变了,弃旧重建
@@ -3322,10 +3320,16 @@ async function openDeployDialog() {
 
   // 用最新的 /config 刷新面板上依赖 cfg 的部分(重开面板、部署结束后调)。
   // 用户正在编辑的文本框不覆盖:只有值仍等于旧 cfg 时才跟着换。
-  const applyCfg = (c) => {
+  // rev = 发起读取时的 commRev:读取期间通信模式又落定过一次保存,读到的那个就可能是旧的,不采用。
+  const applyCfg = (c, rev) => {
     if (!c || typeof c !== "object") return;
     const prev = cfg;
     cfg = c;
+    const listed = Array.isArray(c.communication_profiles);   // 没有 = 这次没读到配置
+    if (!listed || rev !== commRev) {
+      cfg = { ...c, communication_profile: prev.communication_profile,
+              communication_profiles: listed ? c.communication_profiles : prev.communication_profiles };
+    }
     const ws = panel.querySelector("#mb-dep-ws");
     const id = panel.querySelector("#mb-dep-id");
     if (ws.value === (prev.modal_workspace || "")) ws.value = cfg.modal_workspace || "";
@@ -3345,39 +3349,99 @@ async function openDeployDialog() {
     if ([...sel.options].some((o) => o.value === tierNow)) sel.value = tierNow;
     renderComm();
   };
-  overlay._applyCfg = applyCfg;
+  const refreshCfg = async () => {
+    const rev = commRev;
+    applyCfg(await fetchConfig(), rev);
+  };
+  overlay._reopened = () => { refreshCfg(); refreshVer(); };
 
   // 通信模式:NAS 上登记的 VPN profile 单选。只存本机配置、立即保存,与部署无关;没选中就保持未选。
+  // cfg.communication_profile = 最后确定已保存的那个。保存按点击顺序逐个进行,全部落定后单选必须等于它。
   const commEl = panel.querySelector("#mb-dep-comm");
+  let commShown = null;                  // 已画出来的名单;名单没变就只改 checked,不重建 DOM(保住焦点)
+  let commPicked = null;                 // 还有保存没落定时 = 用户最后点的那个
+  let commPending = 0;
+  let commRev = 0;                       // 每落定一次保存 +1
+  let commFailure = "";                  // 最近一次保存的失败说明;成功后清空
+  let commSaved = Promise.resolve();
+  const commErrors = new Map();          // 状态行 → 写上去的失败说明 + 被它盖住的原内容
   const renderComm = () => {
     const names = Array.isArray(cfg.communication_profiles) ? cfg.communication_profiles : [];
-    commEl.innerHTML = names.map((n) =>
-      `<label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
-         <input type="radio" name="mb-dep-comm" value="${escHtml(n)}"${n === cfg.communication_profile ? " checked" : ""}>
-         <span>${escHtml(n)}</span>
+    const current = commPicked ?? cfg.communication_profile;
+    const key = JSON.stringify(names);
+    if (key !== commShown) {
+      commShown = key;
+      commEl.innerHTML = names.map((n) =>
+        `<label style="display:flex;align-items:center;gap:6px;min-width:0;max-width:100%;cursor:pointer;">
+         <input type="radio" name="mb-dep-comm" value="${escHtml(n)}"${n === current ? " checked" : ""} style="flex:none;">
+         <span style="min-width:0;overflow-wrap:anywhere;">${escHtml(n)}</span>
        </label>`).join("");
+    }
+    for (const radio of commEl.querySelectorAll("input")) radio.checked = radio.value === current;
   };
   renderComm();
-  let commSaved = Promise.resolve();     // 按点击顺序逐个保存;部署 / 测试等它落盘后再开始
-  commEl.onchange = (ev) => {
-    const name = ev.target.value;
+  const showCommError = (el) => {
+    const old = commErrors.get(el);
+    const under = old && el.textContent === old.text ? old.under : { text: el.textContent, color: el.style.color };
+    commErrors.set(el, { text: commFailure, under });
+    el.textContent = commFailure;
+    el.style.color = "#f87171";
+  };
+  const clearCommErrors = () => {        // 只撤自己写的;别的操作后来写的、被盖住的都保留
+    for (const [el, { text, under }] of commErrors) {
+      if (el.textContent === text) { el.textContent = under.text; el.style.color = under.color; }
+    }
+    commErrors.clear();
+  };
+  const pickComm = (name) => {
+    commPicked = name;
+    commPending++;
     commSaved = commSaved.then(() => saveComm(name));
   };
+  commEl.onchange = (ev) => pickComm(ev.target.value);
+  // 保存失败后单选已退回原来那个,再点它不会触发 change:当作重新确认,再保存一次(否则下面的 commReady 一直不放行)。
+  commEl.onclick = (ev) => {
+    if (commFailure && !commPending && ev.target.name === "mb-dep-comm"
+        && ev.target.value === cfg.communication_profile) pickComm(ev.target.value);
+  };
   const saveComm = async (name) => {
+    let failure = null;
+    let answered = false;
     try {
       const r = await bridgeFetch("/modal_bridge/config", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ communication_profile: name }),
       });
+      answered = true;
       if (!r.ok) throw await httpError(r, "config");
       cfg = { ...cfg, communication_profile: name };
     } catch (e) {
-      renderComm();       // 没存进去就退回实际生效的那个
-      statusEl.textContent = t("set.save_failed", { msg: String(e) });
-      statusEl.style.color = "#f87171";
-      err("save communication profile failed", e);
+      failure = e;
+      if (!answered) {      // 响应丢了,可能其实已经写入:读回来确认
+        const c = await fetchConfig();
+        if (c && typeof c.communication_profile === "string") {
+          cfg = { ...cfg, communication_profile: c.communication_profile };
+          if (c.communication_profile === name) failure = null;
+        }
+      }
     }
+    commRev++;
+    if (--commPending === 0) commPicked = null;
+    renderComm();           // 后面还有没落定的点击时保持显示那个,否则显示实际生效的
+    commFailure = failure ? t("set.save_failed", { msg: String(failure) }) : "";
+    if (failure) {
+      showCommError(statusEl);
+      err("save communication profile failed", failure);
+    } else clearCommErrors();
   };
+  // 本面板里会与 Modal 通信的操作都先过这里:等最新的选择落定;没存进去就不开始,并在 el 上说明原因。
+  const commReady = async (el) => {
+    let seen;
+    do { seen = commSaved; await seen; } while (seen !== commSaved);
+    if (commFailure && el) showCommError(el);
+    return !commFailure;
+  };
+  const refreshVer = async () => { if (await commReady()) refreshVerBanner(panel); };
 
   // AIGC Studio 交付配置默认折叠(大多数人用不到);已配置过则自动展开。
   // 输入框折叠时仍在 DOM 里,提交 payload 照常读取。
@@ -3386,7 +3450,7 @@ async function openDeployDialog() {
   // 这些光看本地 config 有没有 token 是查不出的(config 字段在不代表云端 app 还活着)。
   testBtn.onclick = async () => {
     testBtn.disabled = true;
-    await commSaved;
+    if (!(await commReady(statusEl))) { testBtn.disabled = false; return; }
     statusEl.textContent = t("test.running");
     statusEl.style.color = "#9aa";
     logEl.style.display = "block";
@@ -3402,7 +3466,7 @@ async function openDeployDialog() {
         const nodes = Array.isArray(m.custom_nodes) ? m.custom_nodes.length : "?";
         statusEl.textContent = t("test.ok", { ver: m.deployed_version ?? "?", warm: m.warm_containers ?? 0, nodes });
         statusEl.style.color = "#34d399";
-        refreshVerBanner(panel);  // 顺带刷新顶部版本徽标
+        refreshVer();  // 顺带刷新顶部版本徽标
       } else {
         const why = String(data.error || t("test.unreach"));
         // 401 = bridge key 与云端不一致,不是「app 没部署 / 被删」(2026-10-05 深度 review F-P3-5)。
@@ -3431,6 +3495,7 @@ async function openDeployDialog() {
 
   nodesLoadBtn.onclick = async () => {
     nodesLoadBtn.disabled = true;
+    if (!(await commReady(nodesStatusEl))) { nodesLoadBtn.disabled = false; return; }
     nodesStatusEl.textContent = t("mn.loading");
     nodesStatusEl.style.color = "#9aa";
     try {
@@ -3501,6 +3566,7 @@ async function openDeployDialog() {
       (n) => n.kind !== "local" && !bakedChecked.some((c) => c.name === n.name));
 
     nodesPruneBtn.disabled = true;
+    if (!(await commReady(nodesStatusEl))) { nodesPruneBtn.disabled = false; return; }
     nodesStatusEl.textContent = t("nodes.redeploying");
     nodesStatusEl.style.color = "#9aa";
     nodesLogEl.style.display = "block";
@@ -3629,6 +3695,7 @@ async function openDeployDialog() {
       return;
     }
     goBtn.disabled = true;
+    if (!(await commReady(statusEl))) { goBtn.disabled = false; return; }
     statusEl.textContent = t("dep.running");
     statusEl.style.color = "#9aa";
     logEl.style.display = "block";
@@ -3646,14 +3713,14 @@ async function openDeployDialog() {
         notify(t("dep.ok.toast"), "success");
         // 凭据已写进 config / Secret:清空输入框,别让明文停在面板里,下次打开也不会误以为没存
         for (const sel of SECRET_INPUTS) { const el = panel.querySelector(sel); if (el) el.value = ""; }
-        doHealthCheck();
-        refreshVerBanner(panel);  // 部署成功 → 版本徽标翻绿(本地↔云端对齐)
+        commReady().then((ok) => { if (ok) doHealthCheck(); });
+        refreshVer();  // 部署成功 → 版本徽标翻绿(本地↔云端对齐)
       } else if (isProtectiveAbort(lastFail)) {
         // C5:保护性中止不是构建失败,别落到「常见是依赖装不上」那句(F-P3-1)
         statusEl.textContent = t("dep.aborted");
         statusEl.style.color = "#f87171";
         notify(t("dep.aborted.toast"), "warn");
-        refreshVerBanner(panel);
+        refreshVer();
       } else {
         statusEl.textContent = t("dep.fail", { rc });
         statusEl.style.color = "#f87171";
@@ -3661,7 +3728,7 @@ async function openDeployDialog() {
         // 失败后也要刷新版本徽标。以前只在成功分支刷,于是部署挂了之后徽标停在打开
         // 对话框时的旧值,用户无从知道"云端现在到底是什么状态、这次改动生效了没有"。
         // 徽标本身会显示真实的 deployed_version 并标黄(不一致),配合下面的文案就清楚了。
-        refreshVerBanner(panel);
+        refreshVer();
       }
     } catch (e) {
       statusEl.textContent = "✗ " + (e.message || e);
@@ -3669,7 +3736,7 @@ async function openDeployDialog() {
     } finally {
       goBtn.disabled = false;
       // 不论成败都重读 /config:has_token_secret 等标志可能已变(失败时凭据也可能已经存下)
-      fetchConfig().then(applyCfg);
+      refreshCfg();
     }
   };
 }

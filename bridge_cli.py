@@ -10,7 +10,7 @@ bridge_cli.py — Modal Bridge 独立 CLI:完全脱离 ComfyUI 使用云端 GPU�
 (`configure` 子命令写入;`deploy` 成功后自动写入 endpoint + key)。
 
 自建者前置(一次性):
-    pip install modal && modal token new     # Modal 账号鉴权
+    pip install -r requirements.txt && modal token new     # Modal 账号鉴权
     python bridge_cli.py deploy --comfyui-tag v0.37.2   # 第一次必须指定;之后沿用上次的
     python bridge_cli.py upload-model /path/to/model.safetensors diffusion_models
 限制(与完整插件的差异):无 custom_node 自动同步(镜像只有内置节点,除非部署者本机同步过)、

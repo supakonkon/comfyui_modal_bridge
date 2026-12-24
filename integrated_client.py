@@ -367,7 +367,11 @@ class Client:
                 self.cache.status(jid, dg, "submitting")
                 try:
                     self.call("submit", identity, request=request)
-                except Exception:
+                except Exception as exc:
+                    if isinstance(exc, modal_comm.CommError) and not exc.sent:
+                        # Refused before leaving the NAS: nothing to observe, and no GPU was started.
+                        self.cache.status(jid, dg, "prepared")
+                        raise
                     # The request may have crossed the network. Observe only; no new ID/spawn.
                     self.cache.status(jid, dg, "unknown")
             timeout = max(180, int(self.cfg.get("worker_timeout_sec", 1200)) + 360)
@@ -380,18 +384,21 @@ class Client:
             progress_updates = 0
             status_polls = status_errors = 0
             last_sampling_progress = None
+            last_error = None
             while deadline is None or time.monotonic() < deadline:
                 throw_exception_if_processing_interrupted()
                 status_polls += 1
                 try:
                     job = self.call("status", identity)
-                except Exception:
+                except Exception as exc:
                     status_errors += 1
+                    last_error = exc
                     if time.monotonic() - last_contact >= timeout:
                         break
                     time.sleep(1.5)
                     continue
                 last_contact = time.monotonic()
+                last_error = None
                 if not job:
                     time.sleep(1.5)
                     continue
@@ -460,7 +467,8 @@ class Client:
                     return result
                 time.sleep(max(0.5, float(self.cfg.get("poll_interval_sec", 1.5))))
             self.cache.status(jid, dg, "unknown")
-            raise RuntimeError("Modal job outcome unresolved; retained job ID " + jid)
+            why = f" ([{last_error.kind}] {last_error})" if isinstance(last_error, modal_comm.CommError) else ""
+            raise RuntimeError("Modal job outcome unresolved; retained job ID " + jid + why)
         except InterruptProcessingException:
             try:
                 job = self.call("cancel", identity)

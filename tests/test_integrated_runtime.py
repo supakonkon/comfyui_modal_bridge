@@ -961,6 +961,34 @@ class RecoveryTest(unittest.TestCase):
         self.assertIs(execution["cold_runtime"], True)
         self.assertIs(execution["snapref_cache_hit"], False)
 
+    def test_submit_refused_before_sending_fails_at_once_and_stays_resubmittable(self):
+        test = self
+        actions = []
+        error = self.client.modal_comm.CommError
+        class FakeClient(self.client.Client):
+            def __init__(self):
+                self.cache = test.cache
+                self.cfg = {}
+                self.health = {"runtime_id": test.r["runtime_version"]}
+                self.tier = test.r["gpu_tier"]
+                self.remote_identity = test.remote
+            def call(self, action, identity=None, **kwargs):
+                actions.append(action)
+                if action == "reserve":
+                    return {"status": "prepared"}
+                raise error("proxy", "proxy is unreachable", sent=False)
+        comfy = types.ModuleType("comfy")
+        comfy.__path__ = []
+        mm = comfy.model_management = types.ModuleType("comfy.model_management")
+        mm.throw_exception_if_processing_interrupted = lambda: None
+        mm.InterruptProcessingException = type("InterruptProcessingException", (Exception,), {})
+        with patch.dict(sys.modules, {"comfy": comfy, "comfy.model_management": mm}):
+            for _ in range(2):          # the same job ID may be submitted again: nothing ran
+                with self.assertRaisesRegex(error, "proxy is unreachable"):
+                    FakeClient().generate(self.r, {})
+        self.assertEqual(actions, ["reserve", "submit"] * 2)
+        self.assertEqual(self.cache.lookup(self.jid)["status"], "prepared")
+
     def test_local_receipt_does_not_construct_modal_client(self):
         self.cache.save_result(self.jid, self.dg, self.manifest, self.blob)
         self.cache.status(self.jid, self.dg, "received")

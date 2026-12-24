@@ -122,7 +122,8 @@ MCP 本地模式就是这么做的。
 
 ### POST /modal_bridge/cancel
 
-`{"job_id": "..."}` → 请求云端取消。看 `still_billing`(`ok` 恒等于 `!still_billing`):
+`{"job_id": "..."}` → 请求云端取消(标准 Queue 任务也可以),走任务开始时固定的通信模式。那条路不可用、而 Modal Setup 里已选了另一个
+可用的模式时,502 响应带 `recovery_profile`(模式名);确认后加 `"recovery": true` 重发,才改用当前选中的模式。看 `still_billing`(`ok` 恒等于 `!still_billing`):
 
 | 返回 | 含义 |
 |---|---|

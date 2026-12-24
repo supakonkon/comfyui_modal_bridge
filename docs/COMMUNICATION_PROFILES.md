@@ -22,17 +22,33 @@
   選択proxyを明示し、`MODAL_DISABLE_API_PROXY=0` を設定する（`.modal.toml` の無効化設定より優先される）。
   子プロセスは起動時にも検査し、迂回設定が残っていれば何も送信せず終了する。
 - **経路の固定**: 経路は `cfg` のスナップショットに含まれる。標準QueueのJobは開始時の `cfg` を最後まで使う。
-  HTTP要求が分かれる旧互換Jobは、送信前にJob IDとプロファイル名を `communication_jobs.json` に記録する
-  （endpointと認証情報は書かない）。`BridgeClient` は同じobjectの中でJobごとに固定する。
+  加えて、標準Queueと旧互換の両方のJobについて、送信前にJob IDとプロファイル名を `communication_jobs.json` に
+  記録する（endpointと認証情報は書かない）。別の要求として届く poll / 取得 / 取消は、再起動後もこの記録の経路を使う。
+  `BridgeClient` は同じobjectの中でJobごとに固定する。
+- **記録の整理** (`modal_comm/jobs.py`): 終わっていないJobの記録は件数では消さない。消すのは、終了
+  （completed / failed / cancelled、標準Queueは受取り済みを含む）を確認した記録のうち新しい1,000件を超えた分と、
+  終了を確認できないまま30日を過ぎた記録だけ（Modalの1回の実行は最長24時間）。
+- **記録がないJob**: 旧版で作られたJobや別の機器から送信したJobには、守るべき開始時の経路の情報がない。
+  poll / 取得 / 取消は、その時点で選択されているプロファイルを使う（未選択なら何も送らない）。推測で記録を補わない。
 - **明示的な復旧**: 自動で別経路へ移ることはない。固定した経路がproxyの問題で使えず、別の有効な
   プロファイルが選択されているとき、`/poll` は `recovery_profile` を返し、画面が確認する。同意した場合だけ
-  `recovery=1` で同じJob IDを観察し、成功したらその経路へ固定し直す。`/cancel` は `recovery: true`、
-  標準QueueのJobは `Modal Recover Result` と `/cancel`、CLIは `status` / `fetch` / `cancel` が復旧操作で、
+  `recovery=1` で同じJob IDを観察する。固定し直すのは、復旧先がそのJobの状態を正常に返したときだけで、
+  401・5xx・`not_found`・通信エラーでは変えない（同意は有効なままなので、画面は次のpollで再び試す）。
+  `/cancel` も標準Queue・旧互換とも通常は固定経路を使い、失敗時に同じ条件で `recovery_profile` を返す。
+  選択中の経路を使うのは `recovery: true` のときだけで、旧互換Jobの画面は確認してからこれを送る。標準QueueのJobには
+  取消カードがないので、ComfyUIの中断（実行中のJobの経路）か、APIの `/cancel` を使う。取消は固定を変えない。
+  結果の回収は `Modal Recover Result`、CLIは `status` / `fetch` / `cancel` が復旧操作で、
   その時点の選択を使う。どれも新しいJobを作らない。
 - **エラーの区別**: `CommError.kind` が `profile` / `proxy` / `proxy_auth` / `blocked`（経路）、`auth`（Modal認証）、
   `connection` / `timeout` / `lost` / `modal`（その他）。deployed version不一致は従来の照合エラーのまま。
-  `sent=False` は「Modalへ何も送っていない」ことが確実な場合だけで、二重submitの判定に使う。
-- **対象外のキー**: Runtime Fingerprint、deploy要否、model/asset cacheのキー、`remote_identity` には入れない。
+  `sent=False` は「Modalへ何も送っていない」ことが確実な場合だけで、二重submitの判定に使う。判定は要求全体に
+  対して行い、redirectや再利用した接続の再試行を含めて一度でも送信が始まれば、以後の失敗は `sent=True` になる。
+  redirect先が返した4xxも、元のPOSTの拒否とはみなさず結果不明とする。
+- **伏字**: 子プロセスのエラーとCLI出力、親が出す子のstderrから、proxyのURL・ユーザー名・パスワード（URL encodeと
+  Basic認証の形を含む）とModal token id / secretを除く。4文字未満の値は、文が壊れないよう独立した語のときだけ伏せる。
+- **gitの設定**: SDKが使うローカル `git` には、envで `core.fsmonitor`・hook・署名検証・資格情報helper・対話的認証・
+  通信を無効にして渡す。名前が任意の `filter.<name>` とsubmodule内の設定までは対象にしない。
+- **対象外のキー**: Runtime Fingerprint、deploy要否、model/asset cacheのキー、要求のdigest、`remote_identity` には入れない。
   `modal_app/` と pluginのversionは変更しない（変更するとcloud redeployが必要になる）。
 
 ## 入口と移行先

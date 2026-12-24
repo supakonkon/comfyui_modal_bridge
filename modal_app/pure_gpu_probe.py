@@ -246,5 +246,19 @@ def main():
     print("RESULT", a.output, flush=True)
 
 
+def _through_communication_process():
+    """This tool runs on the NAS, so it uses the selected VPN profile like every other Modal call."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    import modal_comm
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument("--config", type=Path, default=Path("/opt/ComfyUI/user/default/modal_bridge/config.json"))
+    cfg = json.loads(p.parse_known_args()[0].config.read_text())
+    return modal_comm.run_cli(cfg, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]],
+                              on_line=lambda line: print(line, end="", flush=True))
+
+
 if __name__ == "__main__":
-    main()
+    if getattr(sys.modules.get("guard"), "installed", False):
+        main()
+    else:
+        sys.exit(_through_communication_process())

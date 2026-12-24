@@ -316,9 +316,9 @@ class Cli:
 
 
 def run_cli(args) -> int:
-    """Only the Modal CLI and the plugin's own Secret update are accepted."""
+    """Only the Modal CLI, the plugin's own Secret update and its GPU smoke test are accepted."""
+    import runpy
     if args[:2] == ["-m", "modal"]:
-        import runpy
         sys.path[0:0] = [os.getcwd()]       # same import path as `python -m modal`
         sys.argv = ["modal", *args[2:]]
         runpy.run_module("modal", run_name="__main__", alter_sys=True)
@@ -327,6 +327,11 @@ def run_cli(args) -> int:
         sys.path.insert(0, args[2])
         import node_sync
         return node_sync._secret_upsert_main(args[4:])
+    probe = os.path.join(os.path.dirname(_HERE), "modal_app", "pure_gpu_probe.py")
+    if args and os.path.realpath(args[0]) == os.path.realpath(probe):
+        sys.argv = list(args)
+        runpy.run_path(probe, run_name="__main__")
+        return 0
     print("unsupported Modal CLI command")
     return 2
 

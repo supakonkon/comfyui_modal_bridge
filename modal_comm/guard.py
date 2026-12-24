@@ -14,6 +14,7 @@ import sys
 from urllib.parse import unquote, urlsplit
 
 EXIT_BLOCKED = 97
+installed = False
 PROXY_VARS = ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY")
 # These have their own C network stack and would not raise socket audit events.
 _NATIVE_NETWORK = {"uvloop", "pycares", "aiodns", "grpc", "pycurl"}
@@ -183,4 +184,6 @@ def install() -> str:
     if sys.platform == "win32":
         _guard_iocp(guard)
     sys.addaudithook(guard.hook)
+    global installed
+    installed = True
     return url

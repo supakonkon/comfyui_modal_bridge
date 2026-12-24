@@ -10,7 +10,7 @@ import time
 import uuid
 
 from . import config, local_nodes, modal_comm, modal_volume
-from .integrated_cache import LocalCache, TERMINAL
+from .integrated_cache import LocalCache
 from .modal_comm import jobs as job_routes
 from .modal_app.generation_contract import digest, request_digest, required_models, SNAPREF_FILES, SOCKETS, STYLE_ASSET, runtime_identity
 from .modal_app.tensor_codec import identify, encode_raw
@@ -147,40 +147,37 @@ def select_gpu_tier(tier, deployed_tiers, batch_size):
 
 class Client:
     def __init__(self, cfg=None, recovery=False):
-        # This config snapshot fixes the VPN profile for the whole job.
         self.cfg = cfg if cfg is not None else config.load_config()
-        modal = modal_comm.sdk(self.cfg)
         app = self.cfg["modal_app_name"]
         if recovery:
-            self.control, self.health = read_runtime_health(self.cfg, modal)
+            _, self.health = read_runtime_health(self.cfg)
             verify_runtime_health(self.cfg, self.health, recovery=True)
         else:
             # Reserve validates this exact fingerprint against the deployed
             # runtime BEFORE staging or spawning. No separate health RPC per job.
             self.health = expected_runtime(self.cfg)
-            self.control = modal.Function.from_name(app, "integrated_control")
         tier = self.cfg.get("gpu_tier")
         if not recovery and tier not in ("auto", "cheap", "primary", "top"):
             raise RuntimeError("Select Auto, Cheap, Primary or Top in Modal Setup")
         if not recovery and self.cfg.get("use_sage_attention"):
             raise RuntimeError("Pure runtime does not install SageAttention; disable that setting")
         self.tier = tier
-        self.volume = modal.Volume.from_name(self.health["transfer_volume"], create_if_missing=False)
+        self._connect(self.cfg)
         self.cache = LocalCache(config._config_path().parent / "integrated")
         self.remote_identity = {"app": app, "workspace": self.cfg.get("modal_workspace", ""),
                                 "volume": self.health["transfer_volume"]}
 
-    def _pin_route(self, jid):
-        """Remember this job's route for a later cancel. Local only: never part of the request or its digest."""
-        if self.cfg.get(modal_comm.PROFILE_KEY):    # without a selection nothing can be sent anyway
-            job_routes.pin(config._config_path().parent / job_routes.FILE_NAME, jid, self.cfg, atomic_write_json)
+    def _connect(self, cfg):
+        """Everything this client sends from now on uses the VPN profile in this config snapshot."""
+        self.cfg, modal = cfg, modal_comm.sdk(cfg)
+        self.control = modal.Function.from_name(cfg["modal_app_name"], "integrated_control")
+        self.volume = modal.Volume.from_name(self.health["transfer_volume"], create_if_missing=False)
 
-    def _finish_route(self, jid, dg):
-        try:
-            if self.cache.status(jid, dg) in TERMINAL:
-                job_routes.finish(config._config_path().parent / job_routes.FILE_NAME, jid, atomic_write_json)
-        except Exception as exc:
-            print("[modal_bridge] job route cleanup deferred:", type(exc).__name__, flush=True)
+    def _use_job_route(self, jid):
+        """The job's first route, recorded now if it has none. Local only: never part of the request or its digest."""
+        cfg = job_routes.start(config._config_path().parent / job_routes.DIR_NAME, jid, self.cfg, atomic_write_json)
+        if cfg is not self.cfg:
+            self._connect(cfg)
 
     def call(self, action, identity=None, **kwargs):
         data = dict(identity or {}, **kwargs)
@@ -308,11 +305,8 @@ class Client:
         cache.status(jid, dg, state)
         if state in ("queued", "running", "completed", "received") or remote.get("call_id"):
             client._record_acceptance(jid, dg, job["history"], accepted)
-        try:
-            if state in ("completed", "received"):
-                return client._receive(jid, dg, remote)
-        finally:
-            client._finish_route(jid, dg)
+        if state in ("completed", "received"):
+            return client._receive(jid, dg, remote)
         raise RuntimeError("Existing job " + jid + " is " + state + "; recovery never submits GPU work")
 
     @classmethod
@@ -356,12 +350,13 @@ class Client:
                 self.cache.mark_history_done(jid, dg)
             # A previous ACK may have been lost; never regenerate an already received result.
             try:
+                self._use_job_route(jid)
                 if self.call("ack", identity):
                     self.cache.status(jid, dg, "received")
             except Exception:
                 pass
             return result
-        self._pin_route(jid)        # before anything is sent for this job
+        self._use_job_route(jid)    # before anything is sent for this job
         def report(stage, detail=None):
             throw_exception_if_processing_interrupted()
             if progress:
@@ -505,8 +500,6 @@ class Client:
                     # local pins if the coordinator outcome is uncertain.
                     pass
             raise
-        finally:
-            self._finish_route(jid, dg)
 
 
 def encode_inputs(values, cache):

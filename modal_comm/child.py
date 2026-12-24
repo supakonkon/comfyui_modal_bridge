@@ -237,13 +237,13 @@ class Http:
                    "allow_redirects": False,
                    "timeout": timeout}
         headers = {**p["headers"], "Accept-Encoding": "identity"}
-        if not urlsplit(url).path:
-            url = urlsplit(url)._replace(path="/").geturl()
         # Covers the whole operation: once any request may have left, a later failure (redirect target,
         # aiohttp's own retry on a reused connection) must not be reported as "nothing was sent".
         state = {"sent": False}
         redirected = False
         for _ in range(_MAX_REDIRECTS + 1):
+            if not urlsplit(url).path:
+                url = urlsplit(url)._replace(path="/").geturl()
             if urlsplit(url).scheme != "https" or not urlsplit(url).hostname:
                 raise Failure("blocked", "only https:// is allowed on the Modal route", sent=state["sent"])
             try:

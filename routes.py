@@ -755,32 +755,26 @@ async def _cloud_error_text(r) -> str:
 _TAIL_ON_FAIL = 40
 
 
-def _job_routes_path() -> Path:
-    return cfg_mod._config_path().parent / job_routes.FILE_NAME
+def _job_routes_dir() -> Path:
+    return cfg_mod._config_path().parent / job_routes.DIR_NAME
 
 
 def _job_cfg(job_id: str, cfg: dict) -> dict:
-    """这个任务提交时固定的 VPN 路由(没有记录的任务用当前选择),见 modal_comm/jobs.py。"""
-    return job_routes.config_for(_job_routes_path(), job_id, cfg)
+    """这个任务提交时固定的 VPN 路由(没有记录的任务用当前选择;有记录但读不出来就抛错),见 modal_comm/jobs.py。"""
+    return job_routes.config_for(_job_routes_dir(), job_id, cfg)
 
 
 # 云端 /status 确实认出了这个任务的状态。not_found / auth_failed / unknown 都不算。
 _JOB_SEEN = tuple(s for s in bridge_client._KNOWN_STATUSES if s != "not_found")
 
 
-def _route_done(job_id: str) -> None:
-    """看到任务的终态后标记它的路由记录(之后可被清理)。只是整理,失败不影响已拿到的结果。"""
-    try:
-        job_routes.finish(_job_routes_path(), job_id, atomic_write_json)
-    except Exception as e:
-        print(f"[modal_bridge] job route cleanup deferred: {type(e).__name__}")
-
-
 def _recovery_profile(exc: Exception, used: dict, current: dict) -> str | None:
-    """任务固定的 VPN 路由走不通、而用户现在选的是另一条可用配置时,返回后者的名字 —— 前端据此**询问**
-    用户要不要改用它找回这个任务。这里只报告,从不自动切换。"""
+    """任务固定的 VPN 路由走不通(或它的记录读不出来)、而用户现在选的是另一条可用配置时,返回后者的名字 ——
+    前端据此**询问**用户要不要改用它找回这个任务。这里只报告,从不自动切换。"""
     if not isinstance(exc, modal_comm.CommError) or exc.kind not in exc.PROXY:
         return None
+    if isinstance(exc, job_routes.RecordUnreadable):
+        used = {}                    # 原来的路由不明:现在选的哪一条都算改用
     if modal_comm.with_route_of({}, used) == modal_comm.with_route_of({}, current):
         return None
     try:
@@ -803,7 +797,10 @@ async def _recovery_cfg(job_id: str, current: dict, params) -> tuple[dict, bool]
     与 current 这一份快照比较并沿用它,比较之后再改选也影响不到这次请求。"""
     if "recovery_profile" not in params or params["recovery_profile"] == current.get(modal_comm.PROFILE_KEY):
         return current, True
-    return await asyncio.to_thread(_job_cfg, job_id, current), False
+    try:
+        return await asyncio.to_thread(_job_cfg, job_id, current), False
+    except job_routes.RecordUnreadable:
+        return {}, False             # 同意的名字已经不对,与记录读不读得出来无关
 
 
 async def _run_streamed(resp: web.StreamResponse, cmd: list[str], cwd: str, env: dict, cfg: dict) -> int:
@@ -1709,8 +1706,8 @@ def _setup_routes():
         # 同一个 job_id 重交沿用第一次的路由。
         pinned_id = caller_job_id or str(uuid.uuid4())
         try:
-            cfg = await asyncio.to_thread(_job_cfg, pinned_id, cfg)
-            new_pin = await asyncio.to_thread(job_routes.pin, _job_routes_path(), pinned_id, cfg, atomic_write_json)
+            cfg = await asyncio.to_thread(job_routes.start, _job_routes_dir(), pinned_id, cfg, atomic_write_json)
+            modal_comm.resolve(cfg)
         except Exception as e:
             return web.json_response({"error": str(e)}, status=502)
 
@@ -1733,10 +1730,6 @@ def _setup_routes():
                 print(f"[modal_bridge] ⚠ Submission outcome unknown job_id={unknown_id}: {e}")
                 return web.json_response({"error": str(e), "job_id": unknown_id,
                                           "outcome": "unknown"}, status=502)
-            # 确定没提交:不留路由记录,换了 VPN 再交时用新的选择(重交旧任务时不动它原来的记录)
-            with contextlib.suppress(Exception):
-                if new_pin:
-                    await asyncio.to_thread(job_routes.unpin, _job_routes_path(), pinned_id, atomic_write_json)
             return web.json_response({"error": str(e)}, status=502)
 
         job_id = submit_result.get("id")
@@ -1798,9 +1791,7 @@ def _setup_routes():
                         data = await r.json(content_type=None)
             seen = isinstance(data, dict) and data.get("status") in _JOB_SEEN and data.get("id", job_id) == job_id
             if recovery and seen and contract.is_safe_job_id(job_id):
-                await asyncio.to_thread(job_routes.pin, _job_routes_path(), job_id, cfg, atomic_write_json)
-            if seen and data["status"] in ("completed", "failed", "cancelled"):
-                await asyncio.to_thread(_route_done, job_id)
+                await asyncio.to_thread(job_routes.replace, _job_routes_dir(), job_id, cfg, atomic_write_json)
         except Exception as e:
             return web.json_response({"error": str(e), "kind": getattr(e, "kind", None),
                                       "recovery_profile": _recovery_profile(e, cfg, current)},
@@ -2628,8 +2619,6 @@ def _setup_routes():
             integrated = await asyncio.to_thread(_cancel_integrated, job_id, cfg)
             if integrated is not None:
                 done = integrated["status"] in ("cancelled", "failed", "completed", "received", "not_found")
-                if done and integrated["status"] != "not_found":
-                    await asyncio.to_thread(_route_done, job_id)
                 return web.json_response({**integrated, "ok": done, "still_billing": not done})
             async with modal_comm.session(cfg, timeout=15) as session:
                 result = await modal_client.cancel(session, cfg, job_id)
@@ -2654,8 +2643,6 @@ def _setup_routes():
             print(f"[modal_bridge] cancel job {job_id} FAILED: {result['error']}")
         else:
             print(f"[modal_bridge] cancelled job {job_id}: {result}")
-            if result.get("status") in ("completed", "failed", "cancelled"):
-                await asyncio.to_thread(_route_done, job_id)
         return web.json_response({**result, "ok": not still_billing, "still_billing": still_billing})
 
     # -------- 健康检查(代理一下 Modal 那边的)--------

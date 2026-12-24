@@ -660,65 +660,94 @@ def test_bridge_client_never_goes_direct_inside_the_plugin(monkeypatch, tmp_path
     assert load(alone)._modal_comm() is None
 
 
-# ── job pins ────────────────────────────────────────────────────────────────
-def test_job_pins_survive_switch_and_restart_without_storing_the_endpoint(tmp_path):
-    path = tmp_path / "communication_jobs.json"
+# ── job route records ───────────────────────────────────────────────────────
+def _write_plain(path, data):                      # no fsync: many writes
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def _route(directory, job_id, cfg):
+    return comm.resolve(jobs.config_for(directory, job_id, cfg))
+
+
+def test_job_records_survive_switch_and_restart_without_storing_the_endpoint(tmp_path):
     cfg = _cfg(vpn_a={"endpoint": "127.0.0.1:1", "password": "hidden", "username": "u"}, vpn_b="127.0.0.1:2")
-    assert jobs.pin(path, "j1", cfg, atomic_write_json) is True
-    assert jobs.pin(path, "j1", cfg, atomic_write_json) is False
-    assert "127.0.0.1" not in path.read_text() and "hidden" not in path.read_text()
+    assert jobs.start(tmp_path, "../j1", cfg, atomic_write_json) is cfg
+    (record,) = tmp_path.iterdir()                                # the ID is hashed: it cannot leave the directory
+    assert json.loads(record.read_text(encoding="utf-8")) == {"profile": "vpn-a"}
     switched = {**cfg, "communication_profile": "vpn-b"}
-    assert comm.resolve(jobs.config_for(path, "j1", switched)).name == "vpn-a"
-    assert comm.resolve(jobs.config_for(path, "new", switched)).name == "vpn-b"
+    assert _route(tmp_path, "../j1", switched).name == "vpn-a"
+    assert _route(tmp_path, "new", switched).name == "vpn-b"
+    edited = {**switched, "communication_profiles": {"vpn-a": "127.0.0.1:3", "vpn-b": "127.0.0.1:2"}}
+    assert _route(tmp_path, "../j1", edited).port == 1, "editing the mapping does not move a running job"
     jobs._snapshots.clear()                                       # NAS restart
-    assert comm.resolve(jobs.config_for(path, "j1", switched)).port == 1
+    assert _route(tmp_path, "../j1", switched).port == 1
     # The job's profile was removed: refuse, never move to the current selection.
-    gone = _cfg("vpn-b", vpn_b="127.0.0.1:2")
     with pytest.raises(comm.CommError) as e:
-        comm.resolve(jobs.config_for(path, "j1", gone))
+        _route(tmp_path, "../j1", _cfg("vpn-b", vpn_b="127.0.0.1:2"))
     assert e.value.kind == "profile"
-    path.write_text("{broken", encoding="utf-8")
-    with pytest.raises(RuntimeError):
-        jobs.config_for(path, "j1", switched)
 
 
-def test_pins_of_unfinished_jobs_are_never_dropped_by_count(tmp_path):
-    path = tmp_path / "communication_jobs.json"
+def test_first_record_wins_and_only_replace_changes_it(tmp_path):
+    a = _cfg(vpn_a="127.0.0.1:1", vpn_b="127.0.0.1:2")
+    b = {**a, "communication_profile": "vpn-b"}
+    barrier, routes = threading.Barrier(8), []
+
+    def slow(path, data):
+        time.sleep(0.05)
+        atomic_write_json(path, data)
+
+    def submit(cfg):
+        barrier.wait()
+        routes.append(comm.resolve(jobs.start(tmp_path, "same", cfg, slow)).name)
+    threads = [threading.Thread(target=submit, args=(cfg,)) for cfg in (a, b) * 4]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert len(routes) == 8 and len(set(routes)) == 1, "all of them use the route of the first one"
+    other = b if routes[0] == "vpn-a" else a
+    jobs._snapshots.clear()
+    assert comm.resolve(jobs.start(tmp_path, "same", other, atomic_write_json)).name == routes[0]
+    jobs.replace(tmp_path, "same", other, atomic_write_json)
+    jobs._snapshots.clear()
+    assert _route(tmp_path, "same", {**a, "communication_profile": routes[0]}).name == other["communication_profile"]
+
+
+@pytest.mark.parametrize("content", [b"", b"{broken", b"\xff", b"[]", b"null", b'"vpn-a"', b"{}",
+                                     b'{"profile": 1}', b'{"profile": ""}'])
+def test_damaged_record_is_not_a_missing_one_and_concerns_only_its_job(tmp_path, content):
     cfg = _cfg(vpn_a="127.0.0.1:1", vpn_b="127.0.0.1:2")
-    switched = {**cfg, "communication_profile": "vpn-b"}
-
-    def write(p, data):                             # no fsync: thousands of writes
-        p.write_text(json.dumps(data), encoding="utf-8")
-    jobs.pin(path, "running", cfg, write)
-    for i in range(jobs._KEEP_DONE + 50):
-        jobs.pin(path, f"n{i}", switched, write)
+    jobs.start(tmp_path, "bad", cfg, atomic_write_json)
+    (record,) = tmp_path.iterdir()
+    record.write_bytes(content)
     for restarted in (False, True):
         if restarted:
             jobs._snapshots.clear()
-        assert comm.resolve(jobs.config_for(path, "running", switched)).name == "vpn-a"
-        assert comm.resolve(jobs.config_for(path, "n0", cfg)).name == "vpn-b"
-    # Finished jobs are what makes room, oldest first.
-    for i in range(jobs._KEEP_DONE + 50):
-        jobs.finish(path, f"n{i}", write)
-    kept = json.loads(path.read_text(encoding="utf-8"))
-    assert len(kept) == jobs._KEEP_DONE + 1 and "running" in kept and "n0" not in kept and "n50" in kept
-    # Submitting a finished ID again makes it unfinished.
-    jobs.pin(path, "n50", switched, write)
-    assert "done" not in json.loads(path.read_text(encoding="utf-8"))["n50"]
+        with pytest.raises(jobs.RecordUnreadable):
+            jobs.config_for(tmp_path, "bad", cfg)
+        with pytest.raises(jobs.RecordUnreadable):
+            jobs.start(tmp_path, "bad", cfg, atomic_write_json)
+    assert record.read_bytes() == content
+    assert jobs.start(tmp_path, "new", cfg, atomic_write_json) is cfg
+    jobs.replace(tmp_path, "bad", {**cfg, "communication_profile": "vpn-b"}, atomic_write_json)
+    assert _route(tmp_path, "bad", cfg).name == "vpn-b"
 
 
-def test_unfinished_pin_expires_only_after_a_very_long_time(tmp_path, monkeypatch):
-    path = tmp_path / "communication_jobs.json"
-    cfg = _cfg(vpn_a="127.0.0.1:1")
-    assert jobs._UNFINISHED_MAX_AGE_S >= 7 * 86400, "Modal stops one execution after 24 h at the latest"
-    jobs.pin(path, "old", cfg, atomic_write_json)
-    now = time.time()
-    monkeypatch.setattr(jobs, "time", types.SimpleNamespace(time=lambda: now + jobs._UNFINISHED_MAX_AGE_S - 60))
-    jobs.pin(path, "x", cfg, atomic_write_json)
-    assert "old" in json.loads(path.read_text(encoding="utf-8"))
-    monkeypatch.setattr(jobs, "time", types.SimpleNamespace(time=lambda: now + jobs._UNFINISHED_MAX_AGE_S + 60))
-    jobs.pin(path, "y", cfg, atomic_write_json)
-    assert set(json.loads(path.read_text(encoding="utf-8"))) == {"x", "y"}
+def test_records_are_dropped_by_age_only(tmp_path):
+    cfg = _cfg(vpn_a="127.0.0.1:1", vpn_b="127.0.0.1:2")
+    assert jobs._MAX_AGE_S >= 30 * 86400, "Modal stops one execution after 24 h at the latest"
+    for job, age in (("kept", jobs._MAX_AGE_S - 3600), ("old", jobs._MAX_AGE_S + 3600)):
+        jobs.start(tmp_path, job, cfg, atomic_write_json)
+        os.utime(jobs._path(tmp_path, job), (time.time() - age,) * 2)
+    for i in range(1100):
+        jobs.start(tmp_path, f"n{i}", cfg, _write_plain)
+    jobs._snapshots.clear()
+    switched = {**cfg, "communication_profile": "vpn-b"}
+    assert _route(tmp_path, "kept", switched).name == "vpn-a"
+    assert _route(tmp_path, "n0", switched).name == "vpn-a"
+    assert _route(tmp_path, "old", switched).name == "vpn-b"
+    assert len(list(tmp_path.iterdir())) == 1101
 
 
 def test_selection_is_not_part_of_the_deployment():
@@ -895,14 +924,168 @@ def test_recovery_uses_only_the_mode_the_user_agreed_to(web_app):
     w.harness._run(go)
 
 
+def test_damaged_record_stops_normal_requests_of_that_job_only(web_app, monkeypatch):
+    w, rt, job = web_app, web_app.rt, f"m-{time.time_ns()}"
+    record = rt.job_routes._path(rt._job_routes_dir(), job)
+
+    async def fetch(*a):
+        raise AssertionError("fetched on a guessed route")
+    monkeypatch.setattr(rt, "_fetch_job", fetch)
+
+    async def go(c):
+        assert (await _post(c, "submit", prompt={}, local_nodes={}, job_id=job))[0] == 200
+        record.write_text("[]", encoding="utf-8")
+        await _post(c, "config", communication_profile="vpn-b")
+        w.used.clear()
+        w.submits = 0
+        status, body = await _poll(c, job)
+        assert (status, body["kind"], body["recovery_profile"]) == (502, "profile", "vpn-b")
+        assert "cannot be read" in body["error"]
+        status, body = await _post(c, "cancel", job_id=job)
+        assert (status, body["still_billing"], body["recovery_profile"]) == (502, True, "vpn-b")
+        done = {"status": "completed", "completed_at": time.time()}
+        assert (await _post(c, "fetch_result", job_id=job, modal_state=done))[0] == 502
+        assert (await _post(c, "submit", prompt={}, local_nodes={}, job_id=job))[0] == 502
+        # The agreed name is checked first, whether or not the record can be read.
+        status, body = await _poll(c, job, "&recovery=1&recovery_profile=vpn-a")
+        assert (status, body["recovery_profile"]) == (409, "vpn-b")
+        status, body = await _post(c, "cancel", job_id=job, recovery=True, recovery_profile="vpn-a")
+        assert (status, body["recovery_profile"]) == (409, "vpn-b")
+        assert w.used == [] and w.submits == 0, "nothing was sent for this job"
+        assert record.read_text(encoding="utf-8") == "[]"
+
+        assert (await _post(c, "submit", prompt={}, local_nodes={}, job_id=job + "-new"))[0] == 200
+        assert (await _poll(c, job + "-new"))[1]["status"] == "running"
+        assert (await _post(c, "cancel", job_id=job, recovery=True, recovery_profile="vpn-b"))[1]["ok"] is True
+        assert (await _poll(c, job, "&recovery=1&recovery_profile=vpn-b"))[1]["status"] == "running"
+        await _post(c, "config", communication_profile="vpn-a")
+        assert (await _poll(c, job))[1]["status"] == "running", "the confirmed recovery repaired the record"
+        assert w.used == ["vpn-b"] * 5
+    w.harness._run(go)
+
+
+def test_submitting_an_id_again_or_twice_at_once_keeps_the_first_route(web_app, monkeypatch):
+    w, rt, job = web_app, web_app.rt, f"s-{time.time_ns()}"
+    names = []
+
+    async def go(c):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def submit(session, cfg, **kw):
+            names.append(rt.modal_comm.resolve(cfg).name)
+            if len(names) == 1:
+                entered.set()
+                await release.wait()
+                raise RuntimeError("definitely not submitted")
+            return {"id": kw["job_id"], "gpu": "test"}
+        monkeypatch.setattr(rt.modal_client, "submit_job", submit)
+        first = asyncio.ensure_future(_post(c, "submit", prompt={}, local_nodes={}, job_id=job))
+        await asyncio.wait_for(entered.wait(), 30)
+        await _post(c, "config", communication_profile="vpn-b")
+        assert (await _post(c, "submit", prompt={}, local_nodes={}, job_id=job))[0] == 200
+        release.set()
+        assert (await first)[0] == 502
+        rt.job_routes._snapshots.clear()                    # restart
+        assert (await _post(c, "submit", prompt={}, local_nodes={}, job_id=job))[0] == 200
+        assert names == ["vpn-a"] * 3
+        w.used.clear()
+        await _poll(c, job)
+        assert w.used == ["vpn-a"], "the unsent one must not remove the record the other one relies on"
+    w.harness._run(go)
+
+
+def test_result_is_fetched_on_the_original_route_however_many_jobs_complete(web_app, monkeypatch):
+    w, rt, job = web_app, web_app.rt, f"f-{time.time_ns()}"
+    done = {"status": "completed", "completed_at": time.time()}
+    fetched = []
+
+    async def fetch(final, job_id, subfolder, cfg):
+        fetched.append(rt.modal_comm.resolve(cfg).name)
+        return [{"filename": "x.png"}]
+    monkeypatch.setattr(rt, "_fetch_job", fetch)
+
+    async def go(c):
+        await _post(c, "submit", prompt={}, local_nodes={}, job_id=job)
+        w.reply = (200, done)
+        assert (await _poll(c, job))[1]["status"] == "completed"
+        await _post(c, "config", communication_profile="vpn-b")
+        selected = rt.cfg_mod.load_config()
+        for i in range(1100):
+            rt.job_routes.start(rt._job_routes_dir(), f"{job}-{i}", selected, _write_plain)
+        for i in range(3):
+            await _poll(c, f"{job}-{i}")
+        rt.job_routes._snapshots.clear()                    # restart
+        assert (await _post(c, "fetch_result", job_id=job, modal_state=done))[0] == 200
+        assert fetched == ["vpn-a"]
+    w.harness._run(go)
+
+
+def _standard_queue(monkeypatch):
+    """The real integrated client without ComfyUI: (module, function making the request of a job)."""
+    for name in ("numpy", "zstandard", "lz4"):
+        pytest.importorskip(name)
+    ic = importlib.import_module("comfyui_modal_bridge.integrated_client")
+    mm = types.ModuleType("comfy.model_management")
+    mm.throw_exception_if_processing_interrupted = lambda: None
+    mm.InterruptProcessingException = type("InterruptProcessingException", (Exception,), {})
+    comfy = types.ModuleType("comfy")
+    comfy.__path__, comfy.model_management = [], mm
+    monkeypatch.setitem(sys.modules, "comfy", comfy)
+    monkeypatch.setitem(sys.modules, "comfy.model_management", mm)
+    monkeypatch.setattr(ic, "request_digest", lambda r: "d" * 64)
+    monkeypatch.setattr(sys.modules[ic.LocalCache.__module__], "request_digest", lambda r: "d" * 64)
+    return ic, lambda jid: {"version": 1, "job_id": jid, "assets": {}, "sampling": {"batch_size": 1}}
+
+
+def test_standard_queue_job_processed_again_stays_on_its_first_route(web_app, monkeypatch):
+    w, rt = web_app, web_app.rt
+    ic, request = _standard_queue(monkeypatch)
+    import numpy as np
+    codec = importlib.import_module("comfyui_modal_bridge.modal_app.tensor_codec")
+    job, damaged = (f"{time.time_ns() + i:064x}" for i in range(2))
+    calls = []
+
+    def sdk(cfg):
+        name = rt.modal_comm.resolve(cfg).name
+
+        def remote(action, data):
+            calls.append((action, name))
+            if action == "reserve":
+                raise RuntimeError("stop here")
+            return True
+        return types.SimpleNamespace(
+            Function=types.SimpleNamespace(from_name=lambda app, fn: types.SimpleNamespace(remote=remote)),
+            Volume=types.SimpleNamespace(from_name=lambda volume, create_if_missing: None))
+    monkeypatch.setattr(rt.modal_comm, "sdk", sdk)
+    monkeypatch.setattr(ic, "expected_runtime", lambda cfg: {"runtime_id": "b" * 64, "transfer_volume": "t"})
+
+    def generate(jid, selected):
+        w.harness._set_cfg(gpu_tier="cheap", communication_profile=selected)
+        return ic.Client().generate(request(jid), {})
+    for selected in ("vpn-a", "vpn-b"):
+        with pytest.raises(RuntimeError, match="stop here"):
+            generate(job, selected)
+        rt.job_routes._snapshots.clear()                    # restart
+    assert calls == [("reserve", "vpn-a")] * 2
+
+    # The result is cached, only its ACK was lost.
+    calls.clear()
+    manifest, blob = codec.encode(np.zeros((1, 8, 8, 3), dtype=np.float32), "BHWC")
+    ic.Client().cache.save_result(job, "d" * 64, manifest, blob)
+    assert generate(job, "vpn-b").shape == (1, 8, 8, 3)
+    assert calls == [("ack", "vpn-a")]
+
+    calls.clear()
+    _write_plain(rt.job_routes._path(rt._job_routes_dir(), damaged), [])
+    with pytest.raises(rt.job_routes.RecordUnreadable):
+        generate(damaged, "vpn-b")
+    assert calls == []
+
+
 def test_standard_queue_job_is_cancelled_on_its_own_route(web_app, monkeypatch):
     """Started on A, B selected afterwards: a normal cancel uses A (also after a restart), recovery uses B."""
-    pytest.importorskip("numpy")
-    pytest.importorskip("zstandard")
-    pytest.importorskip("lz4")
     w, rt = web_app, web_app.rt
-    ic = importlib.import_module("comfyui_modal_bridge.integrated_client")
-    routes_file = rt._job_routes_path()
+    ic, request = _standard_queue(monkeypatch)
     job, legacy = (f"{time.time_ns() + i:064x}" for i in range(2))
     calls = []
 
@@ -922,23 +1105,11 @@ def test_standard_queue_job_is_cancelled_on_its_own_route(web_app, monkeypatch):
                 raise RuntimeError("stop here")       # NAS restarted while the job was running
             return {"status": "cancelled"}
     monkeypatch.setattr(ic, "Client", FakeClient)
-    mm = types.ModuleType("comfy.model_management")
-    mm.throw_exception_if_processing_interrupted = lambda: None
-    mm.InterruptProcessingException = type("InterruptProcessingException", (Exception,), {})
-    comfy = types.ModuleType("comfy")
-    comfy.__path__, comfy.model_management = [], mm
-    monkeypatch.setitem(sys.modules, "comfy", comfy)
-    monkeypatch.setitem(sys.modules, "comfy.model_management", mm)
-
-    def request(jid):
-        return {"version": 1, "job_id": jid, "assets": {}, "sampling": {"batch_size": 1}}
-    monkeypatch.setattr(ic, "request_digest", lambda r: "d" * 64)
-    monkeypatch.setattr(sys.modules[ic.LocalCache.__module__], "request_digest", lambda r: "d" * 64)
     sent = request(job)
     with pytest.raises(RuntimeError, match="stop here"):
         FakeClient().generate(sent, {})
-    stored = json.loads(routes_file.read_text(encoding="utf-8"))[job]
-    assert stored["profile"] == "vpn-a" and set(stored) == {"profile", "at"}
+    record = rt.job_routes._path(rt._job_routes_dir(), job)
+    assert json.loads(record.read_text(encoding="utf-8")) == {"profile": "vpn-a"}
     assert "vpn-a" not in json.dumps(sent), "the route is not part of the request, so not of its digest"
     client = FakeClient()
     client.cache.reserve(request(legacy), {}, remote=client.remote_identity)      # older version: no record
@@ -957,7 +1128,7 @@ def test_standard_queue_job_is_cancelled_on_its_own_route(web_app, monkeypatch):
         assert (await _post(c, "cancel", job_id=legacy))[1]["status"] == "cancelled"
         assert calls == [("cancel", "vpn-a"), ("cancel", "vpn-b"), ("cancel", "vpn-a"), ("cancel", "vpn-b")]
     w.harness._run(go)
-    assert json.loads(routes_file.read_text(encoding="utf-8"))[job]["done"]
+    assert json.loads(record.read_text(encoding="utf-8")) == {"profile": "vpn-a"}, "a cancel moves nothing"
 
 
 def test_nothing_is_submitted_without_a_profile(web_app):

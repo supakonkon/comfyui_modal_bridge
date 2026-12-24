@@ -1575,7 +1575,7 @@ test("a save or its confirmation that never answers expires: error shown, usable
     assert.equal(health, 0, "the save is not confirmed");
     assert(status.textContent.includes("timed out"), status.textContent);
     assert.equal(button.disabled, false);
-    assert.equal(checkedMode(d), "vpn-a");
+    assert.equal(checkedMode(d), "", "nobody knows which mode is saved");
     hanging = false;
     pickMode(d, "vpn-b");
     await button.onclick();
@@ -1583,6 +1583,81 @@ test("a save or its confirmation that never answers expires: error shown, usable
     assert.equal(checkedMode(d), "vpn-b");
     assert(!status.textContent.includes("timed out"));
   }
+});
+
+test("save and confirmation both expire: no mode shown as selected, Modal untouched until a save or a config read settles it", async () => {
+  for (const settle of ["same mode", "other mode", "refused", "reopen"]) {
+    let saved = "vpn-a", answer = "hang", health = 0, version = 0;
+    const posts = [], expire = [];
+    const hang = () => new Promise((_, reject) => expire.push(() => reject(new Error("timed out"))));
+    const d = await openDialog({
+      "/modal_bridge/version": () => { version++; return json(200, { reachable: false }); },
+      "/modal_bridge/health": () => { health++; return json(200, { ok: false, error: "x" }); },
+      "/modal_bridge/config": async (o) => {
+        if (o && o.method === "POST") {
+          const name = JSON.parse(o.body).communication_profile;
+          posts.push(name);
+          if (answer === "refuse") return json(400, { error: "refused" });
+          saved = name;                      // written, even when the answer never comes
+          return answer === "hang" ? hang() : json(200, {});
+        }
+        if (answer === "hang" && posts.length) return hang();
+        return json(200, { ...COMM_CFG, communication_profiles: ["vpn-a", "vpn-b", "vpn-c"], communication_profile: saved });
+      },
+    });
+    const status = d.q("#mb-dep-status"), button = d.q("#mb-dep-test");
+    const before = [...commRadios(d)];
+    pickMode(d, "vpn-b");
+    await ticks();
+    expire[0]();
+    await ticks();
+    expire[1]();
+    await ticks();
+    assert.equal(saved, "vpn-b");
+    assert.equal(checkedMode(d), "", settle);
+    assert(status.textContent.includes("dlg.comm.unknown"), status.textContent);
+    assert(!status.textContent.includes("set.save_failed"), "must not claim that nothing changed");
+    await button.onclick();
+    assert.equal(health, 0, settle);
+    assert.equal(button.disabled, false);
+
+    version = 0;
+    await d.sb.openDeployDialog();           // this config read fails as well: still unknown
+    await ticks();
+    expire[2]();
+    await ticks();
+    assert.equal(checkedMode(d), "", settle);
+    assert.equal(version, 0, settle);
+    await button.onclick();
+    assert.equal(health, 0, settle);
+
+    answer = settle === "refused" ? "refuse" : "ok";
+    const expected = { "same mode": "vpn-a", "other mode": "vpn-c" }[settle] || "vpn-b";
+    if (settle === "reopen") await d.sb.openDeployDialog();
+    else pickMode(d, settle === "refused" ? "vpn-a" : expected);
+    await ticks(20);
+    assert.deepEqual(posts, { "same mode": ["vpn-b", "vpn-a"], "other mode": ["vpn-b", "vpn-c"],
+                              refused: ["vpn-b", "vpn-a"], reopen: ["vpn-b"] }[settle], "saved exactly once");
+    assert.equal(saved, expected);
+    assert.equal(checkedMode(d), expected, settle);
+    assert(commRadios(d).every((r, i) => r === before[i]), "rebuilding the radios loses the keyboard focus");
+    if (settle === "refused") {              // the read after the refusal tells what is saved: an ordinary failure
+      assert(status.textContent.includes("set.save_failed"), status.textContent);
+      continue;
+    }
+    assert.equal(status.textContent, "", settle);
+    if (settle === "reopen") assert.equal(version, 1, "the version banner follows once the mode is known");
+    await button.onclick();
+    assert.equal(health, 1, settle);
+  }
+});
+
+test("the unknown-save message asks to select again and does not say the config is unchanged", () => {
+  const T = i18n()["dlg.comm.unknown"];
+  assert(T.ja.includes("確認できません") && T.ja.includes("もう一度選択してください"), T.ja);
+  assert(T.zh.includes("无法确认") && T.zh.includes("重新选择"), T.zh);
+  assert(T.en.includes("Could not confirm") && T.en.includes("select it again"), T.en);
+  assert(!/unchanged|未写入/.test(T.en + T.zh));
 });
 
 test("the shown mode follows what was really saved: late config read, lost response", async () => {

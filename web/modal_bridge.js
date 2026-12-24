@@ -34,6 +34,9 @@ function _locale() {
 const I18N = {
   // —— Setup 部署对话框 ——
   "dlg.comm.title":   { zh: "通信モード", ja: "通信モード", en: "Communication mode" },
+  "dlg.comm.unknown": { zh: "✗ 无法确认通信模式是否已保存:{msg} —— 请重新选择一次",
+                        ja: "✗ 通信モードを保存できたか確認できません:{msg} — もう一度選択してください",
+                        en: "✗ Could not confirm whether the communication mode was saved: {msg} — please select it again" },
   "comm.recover":     { zh: "任务 {job} 原来的通信模式不可用:{msg}\n\n改用当前选中的「{mode}」继续找回这个任务吗?(不会重新提交)",
                         en: "The original communication mode of job {job} is unavailable: {msg}\n\nContinue recovering this job through the selected mode \"{mode}\"? (It is not resubmitted.)" },
   "comm.recover_cancel": { zh: "任务 {job} 原来的通信模式不可用,取消请求没有送达:{msg}\n\n改用当前选中的「{mode}」取消这个任务吗?",
@@ -3336,6 +3339,10 @@ async function openDeployDialog() {
     if (!listed || rev !== commRev) {
       cfg = { ...c, communication_profile: prev.communication_profile,
               communication_profiles: listed ? c.communication_profiles : prev.communication_profiles };
+    } else if (commUnknown && typeof c.communication_profile === "string") {   // 重新读到了实际保存的那个
+      commUnknown = false;
+      commFailure = "";
+      clearCommErrors();
     }
     const ws = panel.querySelector("#mb-dep-ws");
     const id = panel.querySelector("#mb-dep-id");
@@ -3360,7 +3367,11 @@ async function openDeployDialog() {
     const rev = commRev;
     applyCfg(await fetchConfig(), rev);
   };
-  overlay._reopened = () => { refreshCfg(); refreshVer(); };
+  overlay._reopened = () => {
+    const read = refreshCfg();
+    if (commUnknown) read.then(refreshVer);   // 要等这次读取确定了通信模式才能放行
+    else refreshVer();
+  };
 
   // 通信模式:NAS 上登记的 VPN profile 单选。只存本机配置、立即保存,与部署无关;没选中就保持未选。
   // cfg.communication_profile = 最后确定已保存的那个。保存按点击顺序逐个进行,全部落定后单选必须等于它。
@@ -3370,11 +3381,12 @@ async function openDeployDialog() {
   let commPending = 0;
   let commRev = 0;                       // 每落定一次保存 +1
   let commFailure = "";                  // 最近一次保存的失败说明;成功后清空
+  let commUnknown = false;               // 保存没有回应、读回来也失败:不知道实际存的是哪个,一个都不选中
   let commSaved = Promise.resolve();
   const commErrors = new Map();          // 状态行 → 写上去的失败说明 + 被它盖住的原内容
   const renderComm = () => {
     const names = Array.isArray(cfg.communication_profiles) ? cfg.communication_profiles : [];
-    const current = commPicked ?? cfg.communication_profile;
+    const current = commPicked ?? (commUnknown ? null : cfg.communication_profile);
     const key = JSON.stringify(names);
     if (key !== commShown) {
       commShown = key;
@@ -3408,6 +3420,7 @@ async function openDeployDialog() {
   commEl.onchange = (ev) => pickComm(ev.target.value);
   // 保存失败后单选已退回原来那个,再点它不会触发 change:当作重新确认,再保存一次(否则下面的 commReady 一直不放行)。
   const retryComm = (ev) => {
+    if (commUnknown) return;             // 此时一个都没选中,点哪个都会触发 change,别存两次
     if (commFailure && !commPending && ev.target.name === "mb-dep-comm"
         && ev.target.value === cfg.communication_profile) pickComm(ev.target.value);
   };
@@ -3425,11 +3438,13 @@ async function openDeployDialog() {
       answered = true;
       if (!r.ok) throw await httpError(r, "config");
       cfg = { ...cfg, communication_profile: name };
+      commUnknown = false;
     } catch (e) {
       failure = e;
-      if (!answered) {      // 响应丢了或超时,可能其实已经写入:读回来确认
+      if (!answered || commUnknown) {   // 响应丢了或超时(或上一次就没确认),可能其实已经写入:读回来确认
         const c = await fetchConfig({ timeoutMs: COMM_SAVE_TIMEOUT_MS });
-        if (c && typeof c.communication_profile === "string") {
+        commUnknown = typeof c?.communication_profile !== "string";   // 读取失败时 fetchConfig 返回 {}
+        if (!commUnknown) {
           cfg = { ...cfg, communication_profile: c.communication_profile };
           if (c.communication_profile === name) failure = null;
         }
@@ -3438,7 +3453,7 @@ async function openDeployDialog() {
     commRev++;
     if (--commPending === 0) commPicked = null;
     renderComm();           // 后面还有没落定的点击时保持显示那个,否则显示实际生效的
-    commFailure = failure ? t("set.save_failed", { msg: String(failure) }) : "";
+    commFailure = failure ? t(commUnknown ? "dlg.comm.unknown" : "set.save_failed", { msg: String(failure) }) : "";
     if (failure) {
       showCommError(statusEl);
       err("save communication profile failed", failure);

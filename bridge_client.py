@@ -58,6 +58,7 @@ class BridgeHTTPError(BridgeError):
         super().__init__(msg)
         self.status = status
         self.body = body
+        self.redirected = False      # True = 这个状态码来自跳转之后的地址,原请求已经到过服务端
 
 
 class SubmitUnknown(BridgeError):
@@ -159,6 +160,19 @@ def _assert_http_url(url: str) -> None:
 
 
 class _SameOriginRedirect(urllib.request.HTTPRedirectHandler):
+    def http_error_302(self, req, fp, code, msg, headers):
+        try:
+            return super().http_error_302(req, fp, code, msg, headers)
+        except urllib.error.HTTPError:
+            raise
+        except urllib.error.URLError as e:
+            if req.get_method() == "GET":
+                raise
+            # 原来的 POST 已经到过服务端,连不上的只是跳转目标 —— 不能让 never_sent 判成「没发出去」
+            raise ConnectionError(f"redirect target unreachable: {e.reason}") from e
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         def origin(url):
             _assert_http_url(url)
@@ -254,19 +268,24 @@ class BridgeClient:
                 with _open_http(req, timeout=timeout or self.timeout) as r:
                     return json.loads(r.read().decode())
             except urllib.error.HTTPError as e:
+                redirected = e.filename not in (None, url)
                 if e.code == 401:
-                    raise BridgeHTTPError(
+                    err = BridgeHTTPError(
                         "401 unauthorized — bridge key 不对/缺失;"
                         "若 key 没变过,多半是云端版本 < 0.8.3(还不认 X-Bridge-Key 头),"
-                        "在 Modal 面板重新部署一次即可", 401, _err_body(e)[0]) from None
+                        "在 Modal 面板重新部署一次即可", 401, _err_body(e)[0])
+                    err.redirected = redirected
+                    raise err from None
                 if e.code in (502, 503, 504) and attempt < retries:
                     last = BridgeError(f"transient {e.code}")
                     time.sleep(1.5)
                     continue
                 # ⚠ 不再把错误正文当正常响应返回,见 BridgeHTTPError 的说明(2026-10-05 深度 review)
                 body_obj, text = _err_body(e)
-                raise BridgeHTTPError(f"HTTP {e.code} {url.split('?', 1)[0]}: {text or '(无正文)'}",
-                                      e.code, body_obj) from None
+                err = BridgeHTTPError(f"HTTP {e.code} {url.split('?', 1)[0]}: {text or '(无正文)'}",
+                                      e.code, body_obj)
+                err.redirected = redirected
+                raise err from None
             except Exception as e:
                 last = e
                 if attempt < retries:
@@ -318,8 +337,9 @@ class BridgeClient:
             try:
                 d = self._post("run", payload, retries=0)
             except BridgeHTTPError as e:
-                # 4xx = 请求被拒、没有进到 spawn(408 / 429 除外:超时与限流不说明请求被处理了没有)
-                if 400 <= e.status < 500 and e.status not in (408, 429):
+                # 4xx = 请求被拒、没有进到 spawn(408 / 429 除外:超时与限流不说明请求被处理了没有)。
+                # 跳转之后的 4xx 也除外:那是跳转目标的答复,原来的 POST 已经到过云端。
+                if 400 <= e.status < 500 and e.status not in (408, 429) and not e.redirected:
                     # ⚠ 前缀 `/run:`:comfyagent 按它认「确定拒收」。以前是 "HTTP 422 https://…",
                     #   422 / 413 / 404 在那边全被当成结果未知(2026-10-05 深度 review 第二轮)。401 原样
                     #   (消息以 "401" 开头,那边本来就认)。

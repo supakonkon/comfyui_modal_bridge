@@ -208,11 +208,17 @@ class Http:
         fresh = method != "GET"
         if fresh not in self.sessions:
             context = ssl.create_default_context()
+            trace = aiohttp.TraceConfig()       # not called for the proxy's own CONNECT request
+            trace.on_request_headers_sent.append(self._headers_sent)
             self.sessions[fresh] = aiohttp.ClientSession(
-                trust_env=False, cookie_jar=aiohttp.DummyCookieJar(),
+                trust_env=False, trace_configs=[trace], cookie_jar=aiohttp.DummyCookieJar(),
                 connector=aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver(), ssl=context,
                                                force_close=fresh))
         return self.sessions[fresh]
+
+    @staticmethod
+    async def _headers_sent(_session, context, _params):
+        context.trace_request_ctx["sent"] = True
 
     def request(self, p, blobs, emit):
         future = self.asyncio.run_coroutine_threadsafe(self._request(p, blobs), self.loop)
@@ -234,29 +240,36 @@ class Http:
         headers = {**p["headers"], "Accept-Encoding": "identity"}
         if not urlsplit(url).path:
             url = urlsplit(url)._replace(path="/").geturl()
+        # Covers the whole operation: once any request may have left, a later failure (redirect target,
+        # aiohttp's own retry on a reused connection) must not be reported as "nothing was sent".
+        state = {"sent": False}
+        final_url = p["url"]
         for _ in range(_MAX_REDIRECTS + 1):
             if urlsplit(url).scheme != "https" or not urlsplit(url).hostname:
-                raise Failure("blocked", "only https:// is allowed on the Modal route", sent=False)
+                raise Failure("blocked", "only https:// is allowed on the Modal route", sent=state["sent"])
             try:
                 async with self._session(method).request(method, URL(url, encoded=True), headers=headers,
-                                                         data=body, **options) as r:
+                                                         data=body, trace_request_ctx=state, **options) as r:
+                    state["sent"] = True
                     location = r.headers.get("Location")
                     keeps_method = method == "GET" or r.status in (301, 302, 303)
                     if 300 <= r.status < 400 and location and p["redirects"] != "none" and keeps_method:
                         target = urljoin(url, location)
                         if p["redirects"] == "same-origin" and _origin(target) != _origin(url):
                             raise Failure("redirect", "refusing cross-origin or HTTPS-downgrade redirect")
-                        url, method, body = target, "GET", None
+                        final_url, url, method, body = target, target, "GET", None
                         headers.pop("Content-Type", None)
                         continue
-                    return await self._body(r, p.get("spool"))
+                    result, parts = await self._body(r, p.get("spool"))
+                    return {**result, "url": final_url}, parts
             except aiohttp.ClientHttpProxyError as e:
                 kind = "proxy_auth" if e.status == 407 else "proxy"
-                raise Failure(kind, f"proxy could not open a tunnel ({e.status})", sent=False) from None
+                raise Failure(kind, f"proxy could not open a tunnel ({e.status})", sent=state["sent"]) from None
             except aiohttp.ClientProxyConnectionError as e:
-                raise Failure("proxy", f"proxy is unreachable ({type(e.os_error).__name__})", sent=False) from None
+                raise Failure("proxy", f"proxy is unreachable ({type(e.os_error).__name__})",
+                              sent=state["sent"]) from None
             except aiohttp.ClientConnectorError as e:
-                raise Failure("connection", redact(e), sent=False, remote_type=type(e).__name__) from None
+                raise Failure("connection", redact(e), sent=state["sent"], remote_type=type(e).__name__) from None
             except self.asyncio.TimeoutError:
                 raise Failure("timeout", "request timed out", remote_type="TimeoutError") from None
             except aiohttp.ClientError as e:

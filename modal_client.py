@@ -161,7 +161,8 @@ async def submit_job(
             if e.kind in e.PERMANENT:
                 break
             print(f"[modal_bridge] /run attempt {attempt+1} {e.kind} err: {e}, retrying...")
-        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+            # OSError:本机读写失败也可能发生在请求发出之后。漏出去会丢掉 job_id,连同之前尝试的「结果不确定」。
             uncertain += 1
             last_err = e
             print(f"[modal_bridge] /run attempt {attempt+1} network err: {e}, retrying...")

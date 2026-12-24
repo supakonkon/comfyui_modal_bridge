@@ -283,7 +283,10 @@ def call(cfg, op, params, blobs=(), on_line=None):
     with _workers_lock:
         worker = _workers.get(route)
         if worker is None or worker.dead:
-            worker = _workers[route] = _Worker(route)
+            try:
+                worker = _workers[route] = _Worker(route)
+            except OSError as e:
+                raise CommError("lost", f"cannot start the Modal communication process ({type(e).__name__})") from None
         worker.active += 1
         if _reaper is None:
             _reaper = threading.Thread(target=_reap, daemon=True)
@@ -420,8 +423,11 @@ class _Headers(dict):
 
 
 def _http(cfg, method, url, headers, body, timeout, redirects, per_read=False):
-    fd, spool = tempfile.mkstemp(prefix="modal-bridge-")     # used only for bodies over a few MB
-    os.close(fd)
+    try:
+        fd, spool = tempfile.mkstemp(prefix="modal-bridge-")     # used only for bodies over a few MB
+        os.close(fd)
+    except OSError as e:
+        raise CommError("lost", f"cannot create a temporary file ({type(e).__name__}); nothing was sent") from None
     try:
         result, blobs = call(cfg, "http", {
             "method": method, "url": url, "headers": dict(headers or {}), "timeout": timeout,
@@ -430,7 +436,7 @@ def _http(cfg, method, url, headers, body, timeout, redirects, per_read=False):
         if result["spooled"] and os.name == "nt":            # an open file cannot be unlinked there
             with body:
                 body = io.BytesIO(body.read())
-        return result["status"], _Headers(result["headers"]), body
+        return result["status"], _Headers(result["headers"]), body, result["url"]
     finally:
         os.unlink(spool)
 
@@ -452,7 +458,7 @@ def open_url(cfg, req, timeout):
     longer), same-origin redirects only, HTTPError for >= 300,
     URLError only when the request definitely was not sent (see bridge_client.never_sent)."""
     try:
-        status, headers, body = _http(cfg, req.get_method(), req.full_url, dict(req.header_items()),
+        status, headers, body, url = _http(cfg, req.get_method(), req.full_url, dict(req.header_items()),
                                       req.data, timeout, "same-origin", per_read=True)
     except CommError as e:
         if e.kind == "redirect":
@@ -461,7 +467,8 @@ def open_url(cfg, req, timeout):
             raise
         raise urllib.error.URLError(NotSent(f"Tunnel connection failed: {e}")) from e
     if status >= 300:
-        raise urllib.error.HTTPError(req.full_url, status, f"HTTP {status}", headers, body)
+        # As with urllib, the URL is the final one: it differs from req's if a redirect was followed.
+        raise urllib.error.HTTPError(url, status, f"HTTP {status}", headers, body)
     return _UrlResponse(status, headers, body)
 
 
@@ -470,7 +477,7 @@ class NotSent(OSError):
 
 
 class _Response:
-    def __init__(self, status, headers, body):
+    def __init__(self, status, headers, body, _url):
         self.status, self.headers, self._body = status, headers, body
 
     async def read(self):

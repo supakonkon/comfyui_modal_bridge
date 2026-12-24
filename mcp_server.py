@@ -171,7 +171,8 @@ def _submit_local(prompt: dict) -> dict:
             return body           # 插件自己的答复(含它判出的 outcome:unknown)
         # 不带头 = 不是这版插件的答复:中间的代理 / 网关,或 ComfyUI 还没重启(跑的是旧版插件)、插件没加载
         where = "不是插件的答复:可能是中间的代理 / 网关,也可能是 ComfyUI 还没重启、跑的是旧版插件"
-        if 400 <= e.code < 500 and e.code not in (408, 429):     # 3xx 跳转说明不了什么,按未知
+        # 3xx 跳转、以及跳转之后的 4xx(原来的 POST 已经到过上一站)说明不了什么,按未知
+        if 400 <= e.code < 500 and e.code not in (408, 429) and e.filename == BASE + path:
             # 确定的拒绝(代理鉴权、请求体太大、旧插件的 400……):没被受理。正文不一定是插件的,统一成 {ok, error}
             detail = str(body.get("error") or body.get("message") or "")[:300]
             return {"ok": False, "error": f"本机 /submit 回了 HTTP {e.code}({where}),请求没被受理,"

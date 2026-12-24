@@ -32,13 +32,17 @@
   poll / 取得 / 取消は、その時点で選択されているプロファイルを使う（未選択なら何も送らない）。推測で記録を補わない。
 - **明示的な復旧**: 自動で別経路へ移ることはない。固定した経路がproxyの問題で使えず、別の有効な
   プロファイルが選択されているとき、`/poll` は `recovery_profile` を返し、画面が確認する。同意した場合だけ
-  `recovery=1` で同じJob IDを観察する。固定し直すのは、復旧先がそのJobの状態を正常に返したときだけで、
+  `recovery=1` と同意したプロファイル名（`recovery_profile`）を送り、同じJob IDを観察する。固定し直すのは、復旧先がそのJobの状態を正常に返したときだけで、
   401・5xx・`not_found`・通信エラーでは変えない（同意は有効なままなので、画面は次のpollで再び試す）。
   `/cancel` も標準Queue・旧互換とも通常は固定経路を使い、失敗時に同じ条件で `recovery_profile` を返す。
-  選択中の経路を使うのは `recovery: true` のときだけで、旧互換Jobの画面は確認してからこれを送る。標準QueueのJobには
+  選択中の経路を使うのは `recovery: true` のときだけで、旧互換Jobの画面は確認してから、同意した名前と一緒に送る。標準QueueのJobには
   取消カードがないので、ComfyUIの中断（実行中のJobの経路）か、APIの `/cancel` を使う。取消は固定を変えない。
   結果の回収は `Modal Recover Result`、CLIは `status` / `fetch` / `cancel` が復旧操作で、
   その時点の選択を使う。どれも新しいJobを作らない。
+- **同意した名前の照合**: `/poll` と `/cancel` は、`recovery_profile` が要求処理時の選択と一致しなければ何も送らず、
+  固定も変えずに409を返す。応答の `recovery_profile` は現在の選択（復旧先にならないときは `null`）で、画面はその名前で
+  確認し直す。名前のない復旧要求は、APIを直接使う側が「現在の選択」を指定したものとして照合せずに受け付ける。
+  画面は必ず名前を付ける。
 - **エラーの区別**: `CommError.kind` が `profile` / `proxy` / `proxy_auth` / `blocked`（経路）、`auth`（Modal認証）、
   `connection` / `timeout` / `lost` / `modal`（その他）。deployed version不一致は従来の照合エラーのまま。
   `sent=False` は「Modalへ何も送っていない」ことが確実な場合だけで、二重submitの判定に使う。判定は要求全体に

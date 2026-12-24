@@ -90,6 +90,15 @@ MCP 本地模式就是这么做的。
 | `auth_failed` | 本机路由附加:bridge key 与云端不一致(云端 401)。终态,重新部署会刷新 key |
 | `unknown` | 本机路由附加:云端回了其它 HTTP 错误,带 `http_status`。按瞬态处理,继续 poll |
 
+**换通信模式继续观察**:poll 走任务开始时固定的通信模式。那条路不可用、而 Modal Setup 里已选了另一个可用的模式时,
+502 响应带 `recovery_profile`(模式名)。确认后加 `&recovery=1&recovery_profile=<同意的名字>` 重发,才改用当前选中的模式:
+
+| 恢复请求 | 行为(poll 与 cancel 相同) |
+|---|---|
+| `recovery_profile` 与当前选择一致 | 改用这个模式。poll 确实看到任务状态后才改固定到它;cancel 不改固定 |
+| `recovery_profile` 与当前选择不一致(确认后又被改了;空值或非字符串也算) | **HTTP 409**,什么都不发、不切换。`recovery_profile` 是现在可改用的模式,按它重新确认;为 `null` 时没有可改用的,照常重试即可 |
+| 不带 `recovery_profile` | 视为调用方直接指定「处理请求那一刻选中的模式」,不做核对。替用户确认的客户端必须带名字 |
+
 `completed` 的完整对象作为下一步的 `modal_state` 原样传回。
 `completed` 可能带 `warnings: [str]`:工作流里有输出分支被 ComfyUI 校验剔除(比如没接线的 PreviewImage),
 合法分支照常跑完、少了那一份产物,每条写明节点与原因。**模型 / 参数在云端找不到**的分支不会这样放行:
@@ -123,7 +132,8 @@ MCP 本地模式就是这么做的。
 ### POST /modal_bridge/cancel
 
 `{"job_id": "..."}` → 请求云端取消(标准 Queue 任务也可以),走任务开始时固定的通信模式。那条路不可用、而 Modal Setup 里已选了另一个
-可用的模式时,502 响应带 `recovery_profile`(模式名);确认后加 `"recovery": true` 重发,才改用当前选中的模式。看 `still_billing`(`ok` 恒等于 `!still_billing`):
+可用的模式时,502 响应带 `recovery_profile`(模式名);确认后加 `"recovery": true, "recovery_profile": "<同意的名字>"` 重发,才改用当前选中的模式;
+名字与当前选择不一致时回 409(`still_billing: true`),规则见上文 poll 的表。看 `still_billing`(`ok` 恒等于 `!still_billing`):
 
 | 返回 | 含义 |
 |---|---|

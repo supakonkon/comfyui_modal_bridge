@@ -1574,21 +1574,22 @@ function noteRunning(rec, pData) {
 // 任务固定在提交时的 VPN 上。那条路走不通、而用户已在 Setup 里改选了别的通信模式时,后端带 recovery_profile:
 // 问一次用户,同意才用当前选中的模式继续观察**同一个** job(后端随之改挂,从不重新提交);绝不自动切换。
 // 同意过、但那次恢复没看清任务(网络错 / 401 / 查不到)时,后端不会改挂:之后的轮询按已同意的继续试,不再重复询问。
+// 请求里带上同意的那个名字:确认之后选择又变了(别的标签页)时后端回 409、不切换,带上现在的名字 —— 重新询问。
 const _recoveryAsked = new Set();
 const _recoveryAgreed = new Set();
-async function probeJobStatus(jobId, recovery = false) {
+async function probeJobStatus(jobId, agreedMode = null) {
   try {
-    const r = await bridgeFetch(`/modal_bridge/poll?job_id=${encodeURIComponent(jobId)}${recovery ? "&recovery=1" : ""}`,
-                                { background: true });
+    const via = agreedMode ? `&recovery=1&recovery_profile=${encodeURIComponent(agreedMode)}` : "";
+    const r = await bridgeFetch(`/modal_bridge/poll?job_id=${encodeURIComponent(jobId)}${via}`, { background: true });
     const d = await r.json().catch(() => ({}));
-    const alt = !recovery && d && d.recovery_profile;
+    const alt = d && d.recovery_profile !== agreedMode && d.recovery_profile;
     const key = `${jobId}\n${alt}`;
     if (alt && (_recoveryAgreed.has(key) || !_recoveryAsked.has(key))) {
       const agreed = _recoveryAgreed.has(key)
         || confirm(t("comm.recover", { job: jobId.slice(0, 8), mode: alt, msg: d.error || "" }));
       _recoveryAsked.add(key);
       if (agreed) {
-        const probe = await probeJobStatus(jobId, true);
+        const probe = await probeJobStatus(jobId, alt);
         if (probe.transient || probe.status === "auth_failed" || probe.status === "not_found") _recoveryAgreed.add(key);
         else _recoveryAgreed.delete(key);
         return probe;
@@ -1835,9 +1836,10 @@ async function requestCancel(jobId, ctx, wfName = null, aliveStatus = null, opts
     let r;
     [r, d] = await send({});
     // 取消走任务固定的 VPN。那条路不可用、而用户已改选了别的通信模式时问一次,同意才改用它取消(同 probeJobStatus)。
-    if (d.recovery_profile && confirm(t("comm.recover_cancel",
+    // 带上同意的名字;确认之后选择又变了,后端不发送、回现在的名字,这里重新询问。
+    while (d.recovery_profile && confirm(t("comm.recover_cancel",
         { job: jobId.slice(0, 8), mode: d.recovery_profile, msg: d.error || "" }))) {
-      [r, d] = await send({ recovery: true });
+      [r, d] = await send({ recovery: true, recovery_profile: d.recovery_profile });
     }
     // ⚠ 「查无此 job」必须先于错误分支判。云端 0.8.42 起对不存在的 job 回
     //   {status:"not_found", error:"job not found"} —— 带 error 字段,会掉进下面的

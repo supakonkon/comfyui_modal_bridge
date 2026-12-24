@@ -370,8 +370,51 @@ test("取消送不到固定的 VPN:只有用户同意才带 recovery 用当前�
         : {ok: false, status: 502, json: async () => ({ok: false, still_billing: true, error: "down", recovery_profile: "vpn-b"})};
     };
     await t.sandbox.requestCancel("job", t.context(), null);
-    assert.deepEqual(bodies, agree ? [{job_id: "job"}, {job_id: "job", recovery: true}] : [{job_id: "job"}]);
+    assert.deepEqual(bodies, agree ? [{job_id: "job"}, {job_id: "job", recovery: true, recovery_profile: "vpn-b"}] : [{job_id: "job"}]);
     assert.equal(t.observed.alerts, agree ? 0 : 1);
+  }
+});
+
+// 确认框开着时别的标签页把选择从 vpn-b 改成 vpn-c:后端对 vpn-b 回 409 + 现在的名字。
+const changedSelection = (named) => named === "vpn-c"
+  ? {ok: true, status: 200, json: async () => ({ok: true, still_billing: false, id: "job", status: "cancelled"})}
+  : {ok: false, status: named ? 409 : 502, json: async () => ({ok: false, still_billing: true, error: "x", kind: "profile",
+                                                               recovery_profile: named ? "vpn-c" : "vpn-b"})};
+
+test("恢复请求带上同意的模式名;确认后选择变了就重新询问,不同意就不用新的模式", async () => {
+  for (const agreeToNew of [true, false]) {
+    const t = setup();
+    const asked = [], named = [];
+    t.sandbox.t = (_key, vars) => vars.mode;
+    t.sandbox.confirm = (mode) => { asked.push(mode); return mode === "vpn-b" || agreeToNew; };
+    t.sandbox.bridgeFetch = async (url) => {
+      const q = new URL(url, "http://x").searchParams;
+      assert.equal(q.has("recovery"), q.has("recovery_profile"), "recovery without the agreed name");
+      named.push(q.get("recovery_profile"));
+      return changedSelection(q.get("recovery_profile"));
+    };
+    const probe = await t.sandbox.probeJobStatus("job");
+    assert.deepEqual(asked, ["vpn-b", "vpn-c"]);
+    assert.deepEqual(named, agreeToNew ? [null, "vpn-b", "vpn-c"] : [null, "vpn-b"]);
+    assert.equal(agreeToNew ? probe.status : probe.transient, agreeToNew ? "cancelled" : true);
+  }
+});
+
+test("取消请求带上同意的模式名;确认后选择变了就重新询问,不同意就不用新的模式", async () => {
+  for (const agreeToNew of [true, false]) {
+    const t = setup();
+    const asked = [], named = [];
+    t.sandbox.t = (_key, vars) => (vars && vars.mode) || "";
+    t.sandbox.confirm = (mode) => { asked.push(mode); return mode === "vpn-b" || agreeToNew; };
+    t.sandbox.bridgeFetch = async (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      named.push(body.recovery_profile ?? null);
+      return changedSelection(body.recovery_profile);
+    };
+    await t.sandbox.requestCancel("job", t.context(), null);
+    assert.deepEqual(asked, ["vpn-b", "vpn-c"]);
+    assert.deepEqual(named, agreeToNew ? [null, "vpn-b", "vpn-c"] : [null, "vpn-b"]);
+    assert.equal(t.observed.alerts, agreeToNew ? 0 : 1);
   }
 });
 

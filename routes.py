@@ -789,6 +789,23 @@ def _recovery_profile(exc: Exception, used: dict, current: dict) -> str | None:
         return None
 
 
+class _RecoveryChanged(modal_comm.CommError):
+    """用户同意改用的通信模式已经不是现在选中的那个:什么都没发,前端要按现在的选择重新询问。"""
+
+    def __init__(self):
+        super().__init__("profile", "The selected communication mode changed after it was confirmed; "
+                                    "nothing was sent to Modal")
+
+
+async def _recovery_cfg(job_id: str, current: dict, params) -> tuple[dict, bool]:
+    """明确恢复(/poll、/cancel 共用)用的 cfg,以及用户的同意是否仍然有效。params 里的 recovery_profile
+    是用户同意的名字,必须就是现在选中的那个;不带名字 = 调用方直接指定「当前选中的」(见 API.md)。
+    与 current 这一份快照比较并沿用它,比较之后再改选也影响不到这次请求。"""
+    if "recovery_profile" not in params or params["recovery_profile"] == current.get(modal_comm.PROFILE_KEY):
+        return current, True
+    return await asyncio.to_thread(_job_cfg, job_id, current), False
+
+
 async def _run_streamed(resp: web.StreamResponse, cmd: list[str], cwd: str, env: dict, cfg: dict) -> int:
     """跑一条 modal CLI 命令,stdout/stderr 实时流式回前端,返回 returncode。
     命令由通信子进程启动和管理(modal_comm.run_cli,走 cfg 里固定的 VPN 路由),本进程不直接起它。
@@ -1754,10 +1771,15 @@ def _setup_routes():
         cfg = current = cfg_mod.load_config()
         url = modal_client._endpoint(cfg["modal_endpoint_base"], "status")
         # recovery=1:明确的恢复操作,按**当前选中**的 profile 观察同一个 job_id(原来的 VPN 可能已经不可用);
+        # 带 recovery_profile(用户同意的名字)时必须与现在的选择一致,否则 409、不切换。
         # **确实看到了这个任务**才改挂到这条路由(401 / 5xx / not_found 都不改)。只观察,从不提交。
         recovery = request.query.get("recovery") == "1"
         try:
-            if not recovery:
+            if recovery:
+                cfg, agreed = await _recovery_cfg(job_id, current, request.query)
+                if not agreed:
+                    raise _RecoveryChanged()
+            else:
                 cfg = await asyncio.to_thread(_job_cfg, job_id, cfg)
             async with modal_comm.session(cfg, timeout=15) as session:
                 async with session.get(url, params={"job_id": job_id}, allow_redirects=False,
@@ -1781,7 +1803,8 @@ def _setup_routes():
                 await asyncio.to_thread(_route_done, job_id)
         except Exception as e:
             return web.json_response({"error": str(e), "kind": getattr(e, "kind", None),
-                                      "recovery_profile": _recovery_profile(e, cfg, current)}, status=502)
+                                      "recovery_profile": _recovery_profile(e, cfg, current)},
+                                     status=409 if isinstance(e, _RecoveryChanged) else 502)
         # 只在 status 变化时记日志(poll 高频,避免刷屏);终态 failed 把 error 也记上。
         # 这样即使前端超时/放弃,ComfyUI 日志里也能看到 job 走到了哪一步、为何失败。
         st = data.get("status") if isinstance(data, dict) else None
@@ -2596,7 +2619,11 @@ def _setup_routes():
         cfg = current = cfg_mod.load_config()
         try:
             # 两种任务一样:走任务自己的路由;只有 recovery:true(明确恢复,同 /poll)才用当前选中的 profile。
-            if body.get("recovery") is not True:
+            if body.get("recovery") is True:
+                cfg, agreed = await _recovery_cfg(job_id, current, body)
+                if not agreed:
+                    raise _RecoveryChanged()
+            else:
                 cfg = await asyncio.to_thread(_job_cfg, job_id, cfg)
             integrated = await asyncio.to_thread(_cancel_integrated, job_id, cfg)
             if integrated is not None:
@@ -2612,7 +2639,8 @@ def _setup_routes():
             # recovery_profile:固定的路由走不通、而另一条可用 —— 前端据此询问,同意才带 recovery 再取消一次。
             return web.json_response({"ok": False, "still_billing": True, "error": str(e),
                                       "kind": getattr(e, "kind", None),
-                                      "recovery_profile": _recovery_profile(e, cfg, current)}, status=502)
+                                      "recovery_profile": _recovery_profile(e, cfg, current)},
+                                     status=409 if isinstance(e, _RecoveryChanged) else 502)
         if not isinstance(result, dict):
             return web.json_response({"ok": False, "still_billing": True,
                                       "error": f"云端 /cancel 返回了无法识别的内容: {str(result)[:200]}"})

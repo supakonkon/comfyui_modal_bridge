@@ -850,6 +850,39 @@ def test_failed_legacy_cancel_offers_recovery(web_app):
     w.harness._run(go)
 
 
+def test_recovery_uses_only_the_mode_the_user_agreed_to(web_app):
+    """The selection changed (another tab) between the confirmation and the request."""
+    w, job = web_app, f"g-{time.time_ns()}"
+    profiles = {f"vpn-{n}": f"127.0.0.1:{i}" for i, n in enumerate("abc", 1)}
+
+    async def go(c):
+        w.harness._set_cfg(gpu_tier="primary", communication_profiles=profiles, communication_profile="vpn-a")
+        assert (await _post(c, "submit", prompt={}, local_nodes={}, job_id=job))[0] == 200
+        w.down.add("vpn-a")
+        await _post(c, "config", communication_profile="vpn-b")
+        assert (await _poll(c, job))[1]["recovery_profile"] == "vpn-b"
+        await _post(c, "config", communication_profile="vpn-c")
+        w.used.clear()
+        for stale in ("vpn-b", ""):
+            status, body = await _poll(c, job, f"&recovery=1&recovery_profile={stale}")
+            assert (status, body["recovery_profile"]) == (409, "vpn-c"), "asks again, for the current selection"
+        for stale in ("vpn-b", "", None, ["vpn-c"]):
+            status, body = await _post(c, "cancel", job_id=job, recovery=True, recovery_profile=stale)
+            assert (status, body["recovery_profile"]) == (409, "vpn-c")
+            assert body["ok"] is False and body["still_billing"] is True
+        assert w.used == [], "nothing was sent through any VPN"
+
+        await _post(c, "config", communication_profile="vpn-a")
+        status, body = await _poll(c, job, "&recovery=1&recovery_profile=vpn-b")
+        assert (status, body["recovery_profile"]) == (409, None), "the job's own mode is not a recovery"
+        await _post(c, "config", communication_profile="vpn-c")
+        assert w.used == []
+        assert (await _post(c, "cancel", job_id=job, recovery=True, recovery_profile="vpn-c"))[1]["ok"] is True
+        assert (await _poll(c, job, "&recovery=1&recovery_profile=vpn-c"))[1]["status"] == "running"
+        assert w.used == ["vpn-c", "vpn-c"]
+    w.harness._run(go)
+
+
 def test_standard_queue_job_is_cancelled_on_its_own_route(web_app, monkeypatch):
     """Started on A, B selected afterwards: a normal cancel uses A (also after a restart), recovery uses B."""
     pytest.importorskip("numpy")

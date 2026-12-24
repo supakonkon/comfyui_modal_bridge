@@ -34,6 +34,8 @@ function _locale() {
 const I18N = {
   // —— Setup 部署对话框 ——
   "dlg.comm.title":   { zh: "通信モード", en: "Communication mode" },
+  "comm.recover":     { zh: "任务 {job} 原来的通信模式不可用:{msg}\n\n改用当前选中的「{mode}」继续找回这个任务吗?(不会重新提交)",
+                        en: "The original communication mode of job {job} is unavailable: {msg}\n\nContinue recovering this job through the selected mode \"{mode}\"? (It is not resubmitted.)" },
   "dlg.title":        { zh: "☁️ 部署到 Modal", en: "☁️ Deploy to Modal" },
   "dlg.intro":        { zh: "全程在 ComfyUI 里完成,不用开终端。需要 Modal token(免费注册,每月送 $30):",
                         en: "All inside ComfyUI, no terminal. Needs a Modal token (free signup, $30/month free):" },
@@ -1567,11 +1569,21 @@ function noteRunning(rec, pData) {
 //   号称 fail-closed、实际 fail-open。三处各写一份时对 {error} 的处理也各不相同
 //   (跳过 / 清零 / 当成确认),重复代码的维护成本直接变成了 bug,所以收成这一份。
 // job 执行失败的响应也带 error,但同时有 status:"failed" —— 那是终态,如实返回,不当瞬态。
+// 任务固定在提交时的 VPN 上。那条路走不通、而用户已在 Setup 里改选了别的通信模式时,后端带 recovery_profile:
+// 问一次用户,同意才用当前选中的模式继续观察**同一个** job(后端随之改挂,从不重新提交);绝不自动切换。
+const _recoveryAsked = new Set();
 async function probeJobStatus(jobId, recovery = false) {
   try {
     const r = await bridgeFetch(`/modal_bridge/poll?job_id=${encodeURIComponent(jobId)}${recovery ? "&recovery=1" : ""}`,
                                 { background: true });
     const d = await r.json().catch(() => ({}));
+    const alt = !recovery && d && d.recovery_profile;
+    if (alt && !_recoveryAsked.has(`${jobId}\n${alt}`)) {
+      _recoveryAsked.add(`${jobId}\n${alt}`);
+      if (confirm(t("comm.recover", { job: jobId.slice(0, 8), mode: alt, msg: d.error || "" }))) {
+        return await probeJobStatus(jobId, true);
+      }
+    }
     if (!r.ok || !d || typeof d.status !== "string" || !d.status) {
       return { transient: true, data: d };
     }
@@ -2710,8 +2722,7 @@ async function recoverOneTracked(pending, settingSec) {
     if (await gate.settled()) return;
     // 临时错误只能重试,绝不能借机结束这张卡(见函数头注释)。判据与主轮询同一份:
     // 以前这里只防 throw,502 {error} 会一路落到下面、把 not_found 连续计数清零。
-    // 恢复 = 按当前选中的通信模式观察同一个 job(原来的 VPN 可能已不可用);从不重新提交
-    const probe = await probeJobStatus(jobId, true);
+    const probe = await probeJobStatus(jobId);
     if (await gate.settled()) return;   // 取消时在途的 poll 回来:别再改卡片(F-P2-1)
     if (probe.transient) {
       log("recover poll transient (will retry)", probe.data || probe.error);
@@ -3326,8 +3337,12 @@ async function openDeployDialog() {
        </label>`).join("");
   };
   renderComm();
-  commEl.onchange = async (ev) => {
+  let commSaved = Promise.resolve();     // 按点击顺序逐个保存;部署 / 测试等它落盘后再开始
+  commEl.onchange = (ev) => {
     const name = ev.target.value;
+    commSaved = commSaved.then(() => saveComm(name));
+  };
+  const saveComm = async (name) => {
     try {
       const r = await bridgeFetch("/modal_bridge/config", {
         method: "POST", headers: { "Content-Type": "application/json" },
@@ -3350,6 +3365,7 @@ async function openDeployDialog() {
   // 这些光看本地 config 有没有 token 是查不出的(config 字段在不代表云端 app 还活着)。
   testBtn.onclick = async () => {
     testBtn.disabled = true;
+    await commSaved;
     statusEl.textContent = t("test.running");
     statusEl.style.color = "#9aa";
     logEl.style.display = "block";

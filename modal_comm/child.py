@@ -224,10 +224,13 @@ class Http:
         url, method, body = p["url"], p["method"], blobs[0] if blobs else None
         proxy = urlsplit(PROXY)
         auth = guard.proxy_auth(PROXY)
+        limit = p.get("timeout")
+        timeout = (aiohttp.ClientTimeout(total=None, sock_connect=limit, sock_read=limit) if p.get("per_read")
+                   else aiohttp.ClientTimeout(total=limit))
         options = {"proxy": f"http://{proxy.netloc.rpartition('@')[2]}",
                    "proxy_auth": aiohttp.BasicAuth(*auth) if auth else None,
                    "allow_redirects": False,
-                   "timeout": aiohttp.ClientTimeout(total=p.get("timeout"))}
+                   "timeout": timeout}
         headers = {**p["headers"], "Accept-Encoding": "identity"}
         for _ in range(_MAX_REDIRECTS + 1):
             if urlsplit(url).scheme != "https" or not urlsplit(url).hostname:

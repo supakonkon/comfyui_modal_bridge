@@ -763,6 +763,19 @@ def _job_cfg(job_id: str, cfg: dict) -> dict:
     return job_routes.config_for(_job_routes_path(), job_id, cfg)
 
 
+def _recovery_profile(exc: Exception, used: dict, current: dict) -> str | None:
+    """任务固定的 VPN 路由走不通、而用户现在选的是另一条可用配置时,返回后者的名字 —— 前端据此**询问**
+    用户要不要改用它找回这个任务。这里只报告,从不自动切换。"""
+    if not isinstance(exc, modal_comm.CommError) or exc.kind not in exc.PROXY:
+        return None
+    if modal_comm.with_route_of({}, used) == modal_comm.with_route_of({}, current):
+        return None
+    try:
+        return modal_comm.resolve(current).name
+    except modal_comm.CommError:
+        return None
+
+
 async def _run_streamed(resp: web.StreamResponse, cmd: list[str], cwd: str, env: dict, cfg: dict) -> int:
     """跑一条 modal CLI 命令,stdout/stderr 实时流式回前端,返回 returncode。
     命令由通信子进程启动和管理(modal_comm.run_cli,走 cfg 里固定的 VPN 路由),本进程不直接起它。
@@ -1725,7 +1738,7 @@ def _setup_routes():
         if not job_id:
             return web.json_response({"error": "job_id required"}, status=400)
 
-        cfg = cfg_mod.load_config()
+        cfg = current = cfg_mod.load_config()
         url = modal_client._endpoint(cfg["modal_endpoint_base"], "status")
         # recovery=1:明确的恢复操作,按**当前选中**的 profile 观察同一个 job_id(原来的 VPN 可能已经不可用);
         # 查通之后任务改挂到这条路由。只观察,从不提交。
@@ -1751,7 +1764,8 @@ def _setup_routes():
             if recovery and contract.is_safe_job_id(job_id):
                 await asyncio.to_thread(job_routes.pin, _job_routes_path(), job_id, cfg, atomic_write_json)
         except Exception as e:
-            return web.json_response({"error": str(e), "kind": getattr(e, "kind", None)}, status=502)
+            return web.json_response({"error": str(e), "kind": getattr(e, "kind", None),
+                                      "recovery_profile": _recovery_profile(e, cfg, current)}, status=502)
         # 只在 status 变化时记日志(poll 高频,避免刷屏);终态 failed 把 error 也记上。
         # 这样即使前端超时/放弃,ComfyUI 日志里也能看到 job 走到了哪一步、为何失败。
         st = data.get("status") if isinstance(data, dict) else None

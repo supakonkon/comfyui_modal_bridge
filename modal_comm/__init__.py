@@ -419,13 +419,13 @@ class _Headers(dict):
         return super().get(key.lower(), default)
 
 
-def _http(cfg, method, url, headers, body, timeout, redirects):
+def _http(cfg, method, url, headers, body, timeout, redirects, per_read=False):
     fd, spool = tempfile.mkstemp(prefix="modal-bridge-")     # used only for bodies over a few MB
     os.close(fd)
     try:
         result, blobs = call(cfg, "http", {
             "method": method, "url": url, "headers": dict(headers or {}), "timeout": timeout,
-            "redirects": redirects, "spool": spool}, [body] if body is not None else ())
+            "per_read": per_read, "redirects": redirects, "spool": spool}, [body] if body is not None else ())
         body = open(spool, "rb") if result["spooled"] else io.BytesIO(blobs[0])
         if result["spooled"] and os.name == "nt":            # an open file cannot be unlinked there
             with body:
@@ -448,11 +448,12 @@ class _UrlResponse:
 
 
 def open_url(cfg, req, timeout):
-    """urllib-style open for Modal endpoints: same-origin redirects only, HTTPError for >= 300,
+    """urllib-style open for Modal endpoints: timeout per socket operation (large downloads may take
+    longer), same-origin redirects only, HTTPError for >= 300,
     URLError only when the request definitely was not sent (see bridge_client.never_sent)."""
     try:
         status, headers, body = _http(cfg, req.get_method(), req.full_url, dict(req.header_items()),
-                                      req.data, timeout, "same-origin")
+                                      req.data, timeout, "same-origin", per_read=True)
     except CommError as e:
         if e.kind == "redirect":
             raise ValueError(str(e)) from None

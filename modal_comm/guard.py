@@ -7,7 +7,9 @@ barrier for our own dependencies, not a sandbox against hostile code.
 """
 import ipaddress
 import os
+import shlex
 import socket
+import subprocess
 import sys
 from urllib.parse import unquote, urlsplit
 
@@ -15,6 +17,9 @@ EXIT_BLOCKED = 97
 PROXY_VARS = ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY")
 # These have their own C network stack and would not raise socket audit events.
 _NATIVE_NETWORK = {"uvloop", "pycares", "aiodns", "grpc", "pycurl"}
+# These start a fresh interpreter without this hook, and without a subprocess audit event on POSIX.
+_UNGUARDED_SPAWN = {"multiprocessing.popen_spawn_posix", "multiprocessing.popen_spawn_win32",
+                    "multiprocessing.popen_forkserver"}
 # Local, read-only commands the SDK uses for commit metadata and platform detection.
 _LOCAL_GIT = {"rev-parse", "log", "status", "config", "diff", "describe", "branch",
               "rev-list", "symbolic-ref", "show", "ls-files", "diff-index"}
@@ -92,9 +97,17 @@ class Guard:
         return host in self.addresses
 
     def allows_command(self, argv) -> bool:
+        # Our own guarded CLI: <python> <child.py> --cli ...
+        cli = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "child.py"), "--cli"]
+        if isinstance(argv, str) and sys.platform == "win32":   # the event carries the final command line
+            if argv.startswith(subprocess.list2cmdline(cli) + " "):
+                return True
+            argv = [a.strip('"') for a in shlex.split(argv, posix=False)]
         argv = [os.fsdecode(a) for a in argv] if isinstance(argv, (list, tuple)) else []
         if not argv:
             return False
+        if argv[:3] == cli:
+            return True
         name = os.path.basename(argv[0])
         if name == "uname":
             return True
@@ -107,10 +120,7 @@ class Guard:
                     return next(words, None) == "get-url"
                 elif not word.startswith("-"):
                     return word in _LOCAL_GIT
-            return False
-        # Our own guarded CLI: <python> <child.py> --cli ...
-        child = os.path.join(os.path.dirname(os.path.abspath(__file__)), "child.py")
-        return argv[0] == sys.executable and argv[1:3] == [child, "--cli"]
+        return False
 
     def hook(self, event, args):
         if event == "socket.connect":
@@ -129,7 +139,7 @@ class Guard:
             if _text(host) != self.host:
                 _abort("local DNS lookup")
         elif event == "import":
-            if args[0] in _NATIVE_NETWORK:
+            if args[0] in _NATIVE_NETWORK or args[0] in _UNGUARDED_SPAWN:
                 raise ImportError(f"{args[0]} is disabled in the Modal communication process")
         elif event in ("subprocess.Popen", "os.posix_spawn", "os.exec"):
             if not self.allows_command(args[1]):
@@ -152,6 +162,17 @@ def _abort(what: str):
         os._exit(EXIT_BLOCKED)
 
 
+def _guard_iocp(guard):
+    """Windows only: the proactor loop connects through _overlapped.ConnectEx, which has no audit event."""
+    from asyncio import windows_events
+    connect = windows_events.IocpProactor.connect
+
+    def checked(self, conn, address):
+        guard.hook("socket.connect", (conn, address))
+        return connect(self, conn, address)
+    windows_events.IocpProactor.connect = checked
+
+
 def install() -> str:
     """Validate the environment, arm the hook and return the proxy URL."""
     url = check_environment()
@@ -159,5 +180,7 @@ def install() -> str:
     for name in _NATIVE_NETWORK & set(sys.modules):
         raise UnsafeEnvironment(f"{name} is already loaded")
     guard = Guard(parts.hostname, parts.port)
+    if sys.platform == "win32":
+        _guard_iocp(guard)
     sys.addaudithook(guard.hook)
     return url

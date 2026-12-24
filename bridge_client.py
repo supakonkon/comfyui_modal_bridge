@@ -171,9 +171,10 @@ class _SameOriginRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def _modal_comm():
-    """通信子进程的客户端(issue #8)。旁边没有 modal_comm/ = 本文件被单独 vendor 到别处,返回 None;
-    目录在却 import 不了则照常抛错 —— 绝不能因此退回直连。"""
-    if not (Path(__file__).resolve().parent / "modal_comm").is_dir():
+    """通信子进程的客户端(issue #8)。只有本文件被单独 vendor 到别处(旁边没有插件的任何标志文件)才返回 None;
+    在插件目录里 modal_comm 缺失 / import 不了一律照常抛错 —— 绝不能因此退回直连。"""
+    here = Path(__file__).resolve().parent
+    if not any((here / name).exists() for name in ("modal_comm", "modal_app", "health_client.py", "node_sync.py")):
         return None
     if __package__:
         from . import modal_comm
@@ -192,7 +193,8 @@ def _open_http(req, timeout):
     if _is_modal_url(req.full_url):
         comm = _modal_comm()
         if comm is not None:
-            return comm.open_url(comm.load_nas_config(), req, timeout)
+            # comm_cfg:BridgeClient 给同一个任务固定的那份 NAS 配置(= 路由),见 _pin_route
+            return comm.open_url(getattr(req, "comm_cfg", None) or comm.load_nas_config(), req, timeout)
     # 保留默认 ProxyHandler(继承系统代理)，不修改进程全局 opener。
     return urllib.request.build_opener(_SameOriginRedirect()).open(req, timeout=timeout)
 
@@ -205,6 +207,22 @@ class BridgeClient:
         self.base = endpoint_base.rstrip("/")
         self.key = key or ""
         self.timeout = timeout
+        self._job_cfgs: dict = {}      # job_id → 第一次请求时的 NAS 配置快照
+
+    def _pin_route(self, req, job_id) -> None:
+        """同一个任务的 submit / status / fetch / cancel 走同一条 VPN 路由,中途改选只影响下一个任务。
+        只固定在本对象里:之后另起进程拿 job_id 查询 / 取回 / 取消是明确的恢复操作,用当时选中的 profile。"""
+        if job_id and _is_modal_url(req.full_url):
+            comm = _modal_comm()
+            if comm is not None:
+                if job_id not in self._job_cfgs:
+                    cfg = comm.load_nas_config()
+                    try:
+                        comm.resolve(cfg)
+                    except comm.CommError:
+                        return                 # 没选 / 没登记:不固定;open_url 会报「没有发出去」
+                    self._job_cfgs[job_id] = cfg
+                req.comm_cfg = self._job_cfgs[job_id]
 
     # ── 底层 ──
     def _url(self, label: str) -> str:
@@ -223,6 +241,8 @@ class BridgeClient:
         """发一次请求(502/503/504 与网络错按 retries 重试),返回解析后的 JSON。
         HTTP 非 2xx 一律抛 BridgeHTTPError(带状态码与正文);网络错 / 超时 / 非 JSON 抛 BridgeError。"""
         data = json.dumps(body).encode() if body is not None else None
+        job_id = (body.get("job_id") if body is not None
+                  else urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).get("job_id", [None])[0])
         last: Exception | None = None
         for attempt in range(retries + 1):
             headers = {"X-Bridge-Key": self.key}
@@ -230,6 +250,7 @@ class BridgeClient:
                 headers["Content-Type"] = "application/json"
             req = urllib.request.Request(url, data=data, headers=headers)
             try:
+                self._pin_route(req, job_id)
                 with _open_http(req, timeout=timeout or self.timeout) as r:
                     return json.loads(r.read().decode())
             except urllib.error.HTTPError as e:
@@ -583,6 +604,7 @@ class BridgeClient:
         # 先写 .part、校验后原子 rename:中断若直接写终名会留下"看起来完整"的残缺文件。
         part = local.with_name(local.name + ".part")
         try:
+            self._pin_route(dl_req, job_id)
             with _open_http(dl_req, timeout=600) as r, open(part, "wb") as f:
                 clen = _content_length(r.headers)
                 size = 0

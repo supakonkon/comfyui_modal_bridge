@@ -389,6 +389,45 @@ def test_guard_allows_the_proxy_and_local_git(net):
     assert a.seen == [("api.modal.com:443", "")]
 
 
+def test_git_config_of_the_user_starts_no_program(tmp_path):
+    marker, script, repo = tmp_path / "ran", tmp_path / "monitor.sh", tmp_path / "repo"
+    script.write_text(f"#!/bin/sh\ntouch '{marker}'\n", encoding="utf-8")
+    script.chmod(0o755)
+    repo.mkdir()
+
+    def git(*args, env=None):
+        return subprocess.run(["git", *args], cwd=repo, env=env, capture_output=True, text=True, check=True)
+    git("init")
+    git("config", "core.fsmonitor", str(script))
+    (repo / "file").write_text("x", encoding="utf-8")
+    git("add", "file")
+    git("status")
+    assert marker.exists(), "the setup must really start the program"
+    marker.unlink()
+    base = {**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "user.name", "GIT_CONFIG_VALUE_0": "kept"}
+    env = comm.child_environment(comm.resolve(_cfg(vpn_a="127.0.0.1:9")), base)
+    assert git("status", "--porcelain", env=env).stdout == "A  file\n" and not marker.exists()
+    assert git("config", "user.name", env=env).stdout == "kept\n"
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+
+
+# ── redaction ───────────────────────────────────────────────────────────────
+def test_errors_and_logs_hide_all_route_credentials():
+    import base64
+    route = comm.resolve({**_cfg(vpn_a={"endpoint": "127.0.0.1:9", "username": "me", "password": "p:w /x"}),
+                          "modal_token_id": "ak-id-value", "modal_token_secret": "as-secret-value"})
+    basic = base64.b64encode(b"me:p:w /x").decode()
+    text = f"{route.proxy_url} user=me memo {basic} p:w /x p%3Aw%20%2Fx ak-id-value (as-secret-value)"
+    code = ("import os, sys; sys.path.insert(0, os.environ['COMM']); "
+            "import child; child.PROXY = os.environ['HTTPS_PROXY']; "
+            "print(child.redact(sys.stdin.read(), ['new-token']))")
+    child = subprocess.run([sys.executable, "-c", code], input=text + " new-token", capture_output=True, text=True,
+                           env={**comm.child_environment(route), "COMM": str(ROOT / "modal_comm")}, check=True)
+    expected = "<proxy> user=*** memo *** *** *** *** (***)"
+    assert child.stdout.strip() == expected + " ***"
+    assert comm._Worker._clean(types.SimpleNamespace(route=route), text) == expected
+
+
 # ── CLI ─────────────────────────────────────────────────────────────────────
 @pytest.fixture
 def fake_cli(tmp_path, monkeypatch):
@@ -459,6 +498,110 @@ def test_lost_submit_reply_is_unknown_and_keeps_the_job_id(net, monkeypatch):
     assert {json.loads(r.body)["job_id"] for r in net.origin.requests} == {"job-1"}, "retries stay idempotent"
 
 
+def _bridge(cfg, monkeypatch, tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(cfg), encoding="utf-8")
+    monkeypatch.setenv("MODAL_BRIDGE_LOCAL_CONFIG", str(path))
+    client = bc.BridgeClient(BASE, "k", timeout=30)
+    client._SUBMIT_RETRY_DELAYS = ()
+    return client
+
+
+@pytest.mark.parametrize("status", [301, 302, 303])
+def test_post_reached_modal_then_redirect_target_fails_at_the_proxy(net, monkeypatch, tmp_path, status):
+    """The redirect answer proves that /run was reached: the later proxy refusal must not hide that."""
+    a = net.proxy()
+
+    def reply(h, body):
+        a.refuse, a.refuse_after = 502, 0          # every new tunnel is refused from now on
+        return status, b"", {"Location": "/?again=1"}
+    net.origin.reply = reply
+    with pytest.raises(bc.SubmitUnknown) as e:
+        _bridge(_cfg(vpn_a=a.endpoint), monkeypatch, tmp_path).submit(WF, job_id="keep-me")
+    assert e.value.job_id == "keep-me"
+    assert [json.loads(r.body)["job_id"] for r in net.origin.requests] == ["keep-me"]
+
+
+def test_redirect_hop_errors_are_marked_as_sent(net):
+    a = net.proxy()
+    cfg = _cfg(vpn_a=a.endpoint)
+    params = {"method": "POST", "url": f"{BASE}-run.modal.run/", "headers": {}, "redirects": "follow"}
+    net.origin.reply = lambda h, body: (302, b"", {"Location": "http://ws--app-run.modal.run/"})
+    with pytest.raises(comm.CommError) as e:
+        comm.call(cfg, "http", params, [b"{}"])
+    assert e.value.kind == "blocked" and e.value.sent is True
+
+    def refuse(h, body):
+        a.refuse = 407
+        return 302, b"", {"Location": "/next"}
+    net.origin.reply = refuse
+    with pytest.raises(comm.CommError) as e:
+        comm.call(cfg, "http", params, [b"{}"])
+    assert e.value.kind == "proxy_auth" and e.value.sent is True
+
+
+def test_rejection_from_a_redirect_target_is_not_a_definite_refusal(net, monkeypatch, tmp_path):
+    net.origin.reply = lambda h, body: ((302, b"", {"Location": "/next"}) if h.command == "POST"
+                                        else (405, b"{}", {}))
+    client = _bridge(_cfg(vpn_a=net.proxy().endpoint), monkeypatch, tmp_path)
+    with pytest.raises(bc.SubmitUnknown) as e:
+        client.submit(WF, job_id="keep-me")
+    assert e.value.job_id == "keep-me"
+    net.origin.reply = lambda h, body: (422, b"{}", {})
+    with pytest.raises(bc.BridgeError) as e:
+        client.submit(WF, job_id="refused")
+    assert not isinstance(e.value, bc.SubmitUnknown), "a direct 4xx still means: not submitted"
+
+
+def test_retry_on_a_reused_connection_is_not_reported_as_unsent(net):
+    a = net.proxy()
+    cfg = _cfg(vpn_a=a.endpoint)
+    assert _get(cfg)[0] == 200
+
+    def drop(h, body):
+        a.refuse, a.refuse_after = 502, 0
+        return None
+    net.origin.reply = drop
+    with pytest.raises(comm.CommError) as e:
+        _get(cfg)
+    assert len(net.origin.requests) == 2 and e.value.sent is True
+
+
+def test_urllib_path_keeps_a_redirected_post_uncertain():
+    """The vendored client and the MCP → ComfyUI hop use urllib directly."""
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_a):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.server.socket.close()             # the redirect target refuses connections
+            self.send_response(302)
+            self.send_header("Location", "/next")
+            self.end_headers()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.handle_request, daemon=True)
+    thread.start()
+    req = urllib.request.Request(f"http://127.0.0.1:{server.server_address[1]}/run", data=b"{}")
+    with pytest.raises(OSError) as e:
+        bc._open_http(req, timeout=10)
+    thread.join(10)
+    assert "redirect target unreachable" in str(e.value) and not bc.never_sent(e.value)
+
+
+def test_local_io_error_after_an_uncertain_attempt_keeps_the_job_id(monkeypatch):
+    errors = [comm.CommError("connection", "reset", sent=True), OSError("disk full")]
+
+    class Session:
+        def post(self, *a, **kw):
+            raise errors.pop(0) if errors else OSError("disk full")
+    real = asyncio.sleep
+    monkeypatch.setattr(mc.asyncio, "sleep", lambda s, *a: real(0))
+    with pytest.raises(mc.SubmitUnknown) as e:
+        asyncio.run(mc.submit_job(Session(), _cfg(vpn_a="127.0.0.1:1"), WF, job_id="keep-me"))
+    assert e.value.job_id == "keep-me"
+
+
 def test_bridge_client_keeps_a_job_on_its_first_route(net, monkeypatch, tmp_path):
     a, b = net.proxy(), net.proxy()
     path = tmp_path / "config.json"
@@ -527,6 +670,45 @@ def test_job_pins_survive_switch_and_restart_without_storing_the_endpoint(tmp_pa
         jobs.config_for(path, "j1", switched)
 
 
+def test_pins_of_unfinished_jobs_are_never_dropped_by_count(tmp_path):
+    path = tmp_path / "communication_jobs.json"
+    cfg = _cfg(vpn_a="127.0.0.1:1", vpn_b="127.0.0.1:2")
+    switched = {**cfg, "communication_profile": "vpn-b"}
+
+    def write(p, data):                             # no fsync: thousands of writes
+        p.write_text(json.dumps(data), encoding="utf-8")
+    jobs.pin(path, "running", cfg, write)
+    for i in range(jobs._KEEP_DONE + 50):
+        jobs.pin(path, f"n{i}", switched, write)
+    for restarted in (False, True):
+        if restarted:
+            jobs._snapshots.clear()
+        assert comm.resolve(jobs.config_for(path, "running", switched)).name == "vpn-a"
+        assert comm.resolve(jobs.config_for(path, "n0", cfg)).name == "vpn-b"
+    # Finished jobs are what makes room, oldest first.
+    for i in range(jobs._KEEP_DONE + 50):
+        jobs.finish(path, f"n{i}", write)
+    kept = json.loads(path.read_text(encoding="utf-8"))
+    assert len(kept) == jobs._KEEP_DONE + 1 and "running" in kept and "n0" not in kept and "n50" in kept
+    # Submitting a finished ID again makes it unfinished.
+    jobs.pin(path, "n50", switched, write)
+    assert "done" not in json.loads(path.read_text(encoding="utf-8"))["n50"]
+
+
+def test_unfinished_pin_expires_only_after_a_very_long_time(tmp_path, monkeypatch):
+    path = tmp_path / "communication_jobs.json"
+    cfg = _cfg(vpn_a="127.0.0.1:1")
+    assert jobs._UNFINISHED_MAX_AGE_S >= 7 * 86400, "Modal stops one execution after 24 h at the latest"
+    jobs.pin(path, "old", cfg, atomic_write_json)
+    now = time.time()
+    monkeypatch.setattr(jobs, "time", types.SimpleNamespace(time=lambda: now + jobs._UNFINISHED_MAX_AGE_S - 60))
+    jobs.pin(path, "x", cfg, atomic_write_json)
+    assert "old" in json.loads(path.read_text(encoding="utf-8"))
+    monkeypatch.setattr(jobs, "time", types.SimpleNamespace(time=lambda: now + jobs._UNFINISHED_MAX_AGE_S + 60))
+    jobs.pin(path, "y", cfg, atomic_write_json)
+    assert set(json.loads(path.read_text(encoding="utf-8"))) == {"x", "y"}
+
+
 def test_selection_is_not_part_of_the_deployment():
     cfg = {"modal_app_name": "a", "comfyui_tag": "v1"}
     before = node_sync.deploy_env(cfg)
@@ -541,13 +723,21 @@ def web_app(monkeypatch):
     pytest.importorskip("aiohttp")
     import test_routes as harness
     rt = sys.modules["comfyui_modal_bridge.routes"]
-    state = types.SimpleNamespace(harness=harness, rt=rt, used=[], down=set(), submits=0)
+    state = types.SimpleNamespace(harness=harness, rt=rt, used=[], down=set(), submits=0,
+                                  reply=(200, {"status": "running"}))
 
     class Reply:
-        status = 200
+        def __init__(self):
+            self.status, self.data = state.reply
 
         async def json(self, content_type=None):
-            return {"status": "running"}
+            return self.data
+
+        async def text(self, *a, **kw):
+            return json.dumps(self.data)
+
+        async def read(self):
+            return json.dumps(self.data).encode()
 
     class Context:
         async def __aenter__(self):
@@ -622,6 +812,107 @@ def test_route_is_fixed_at_submit_and_only_explicit_recovery_moves_it(web_app):
         assert w.used[2:] == ["vpn-b"] * 3, "explicit recovery re-pins the same job"
         assert w.submits == 2, "recovery never submits"
     w.harness._run(go)
+
+
+@pytest.mark.parametrize("reply", [
+    (401, {"error": "unauthorized"}), (500, {"error": "boom"}), (503, {}), (302, {}),
+    (200, {"status": "not_found", "error": "job not found"}), (200, {"error": "no status"}), (200, ["odd"]),
+    (200, {"id": "another-job", "status": "running"}),
+])
+def test_recovery_that_did_not_see_the_job_keeps_its_route(web_app, reply):
+    w, job = web_app, f"r-{time.time_ns()}"
+
+    async def go(c):
+        assert (await _post(c, "submit", prompt={}, local_nodes={}, job_id=job))[0] == 200
+        await _post(c, "config", communication_profile="vpn-b")
+        w.reply = reply
+        w.used.clear()
+        await _poll(c, job, "&recovery=1")
+        w.reply = (200, {"id": job, "status": "running"})
+        await _poll(c, job)
+        assert w.used == ["vpn-b", "vpn-a"], "the unconfirmed recovery must not move the job"
+        await _poll(c, job, "&recovery=1")
+        await _poll(c, job)
+        assert w.used[2:] == ["vpn-b", "vpn-b"], "a confirmed one does"
+    w.harness._run(go)
+
+
+def test_failed_legacy_cancel_offers_recovery(web_app):
+    w, job = web_app, f"x-{time.time_ns()}"
+
+    async def go(c):
+        await _post(c, "submit", prompt={}, local_nodes={}, job_id=job)
+        w.down.add("vpn-a")
+        assert (await _post(c, "cancel", job_id=job))[1]["recovery_profile"] is None, "no other mode is selected"
+        await _post(c, "config", communication_profile="vpn-b")
+        status, body = await _post(c, "cancel", job_id=job)
+        assert (status, body["still_billing"], body["recovery_profile"]) == (502, True, "vpn-b")
+    w.harness._run(go)
+
+
+def test_standard_queue_job_is_cancelled_on_its_own_route(web_app, monkeypatch):
+    """Started on A, B selected afterwards: a normal cancel uses A (also after a restart), recovery uses B."""
+    pytest.importorskip("numpy")
+    pytest.importorskip("zstandard")
+    pytest.importorskip("lz4")
+    w, rt = web_app, web_app.rt
+    ic = importlib.import_module("comfyui_modal_bridge.integrated_client")
+    routes_file = rt._job_routes_path()
+    job, legacy = (f"{time.time_ns() + i:064x}" for i in range(2))
+    calls = []
+
+    class FakeClient(ic.Client):
+        def __init__(self, cfg=None, recovery=False):
+            self.cfg = cfg if cfg is not None else rt.cfg_mod.load_config()
+            self.cache = ic.LocalCache(rt.cfg_mod._config_path().parent / "integrated")
+            self.tier, self.health = "cheap", {"runtime_id": "b" * 64}
+            self.remote_identity = {"app": "mock"}
+
+        def call(self, action, identity=None, **kwargs):
+            name = rt.modal_comm.resolve(self.cfg).name
+            calls.append((action, name))
+            if name in w.down:
+                raise rt.modal_comm.CommError("proxy", "proxy is unreachable")
+            if action == "reserve":
+                raise RuntimeError("stop here")       # NAS restarted while the job was running
+            return {"status": "cancelled"}
+    monkeypatch.setattr(ic, "Client", FakeClient)
+    mm = types.ModuleType("comfy.model_management")
+    mm.throw_exception_if_processing_interrupted = lambda: None
+    mm.InterruptProcessingException = type("InterruptProcessingException", (Exception,), {})
+    comfy = types.ModuleType("comfy")
+    comfy.__path__, comfy.model_management = [], mm
+    monkeypatch.setitem(sys.modules, "comfy", comfy)
+    monkeypatch.setitem(sys.modules, "comfy.model_management", mm)
+
+    def request(jid):
+        return {"version": 1, "job_id": jid, "assets": {}, "sampling": {"batch_size": 1}}
+    monkeypatch.setattr(ic, "request_digest", lambda r: "d" * 64)
+    monkeypatch.setattr(sys.modules[ic.LocalCache.__module__], "request_digest", lambda r: "d" * 64)
+    sent = request(job)
+    with pytest.raises(RuntimeError, match="stop here"):
+        FakeClient().generate(sent, {})
+    stored = json.loads(routes_file.read_text(encoding="utf-8"))[job]
+    assert stored["profile"] == "vpn-a" and set(stored) == {"profile", "at"}
+    assert "vpn-a" not in json.dumps(sent), "the route is not part of the request, so not of its digest"
+    client = FakeClient()
+    client.cache.reserve(request(legacy), {}, remote=client.remote_identity)      # older version: no record
+
+    async def go(c):
+        await _post(c, "config", communication_profile="vpn-b")
+        rt.job_routes._snapshots.clear()                    # restart
+        w.down.add("vpn-a")
+        calls.clear()
+        status, body = await _post(c, "cancel", job_id=job)
+        assert (status, body["still_billing"], body["recovery_profile"]) == (502, True, "vpn-b")
+        status, body = await _post(c, "cancel", job_id=job, recovery=True)
+        assert status == 200 and body["status"] == "cancelled"
+        w.down.clear()
+        assert (await _post(c, "cancel", job_id=job))[1]["status"] == "cancelled"
+        assert (await _post(c, "cancel", job_id=legacy))[1]["status"] == "cancelled"
+        assert calls == [("cancel", "vpn-a"), ("cancel", "vpn-b"), ("cancel", "vpn-a"), ("cancel", "vpn-b")]
+    w.harness._run(go)
+    assert json.loads(routes_file.read_text(encoding="utf-8"))[job]["done"]
 
 
 def test_nothing_is_submitted_without_a_profile(web_app):

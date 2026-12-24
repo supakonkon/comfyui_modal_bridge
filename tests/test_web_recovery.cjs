@@ -335,6 +335,46 @@ test("job 固定的 VPN 不可用:只有用户同意才改用当前通信模式,
   }
 });
 
+test("同意恢复但那次没看清任务:之后按已同意的继续试,不重复询问;看清后停用", async () => {
+  const t = setup();
+  let asked = 0, recoveries = 0;
+  t.sandbox.confirm = () => { asked++; return true; };
+  t.sandbox.bridgeFetch = async (url) => {
+    if (!url.includes("&recovery=1")) {
+      return {ok: false, status: 502, json: async () => ({error: "down", kind: "proxy", recovery_profile: "vpn-b"})};
+    }
+    recoveries++;
+    if (recoveries === 1) return {ok: false, status: 502, json: async () => ({error: "timeout"})};
+    if (recoveries === 2) return {ok: true, json: async () => ({status: "unknown", http_status: 500})};
+    return {ok: true, json: async () => ({status: "running"})};
+  };
+  assert.equal((await t.sandbox.probeJobStatus("job")).transient, true);
+  assert.equal((await t.sandbox.probeJobStatus("job")).transient, true);
+  assert.equal((await t.sandbox.probeJobStatus("job")).status, "running");
+  await t.sandbox.probeJobStatus("job");
+  assert.equal(asked, 1);
+  assert.equal(recoveries, 3);
+});
+
+test("取消送不到固定的 VPN:只有用户同意才带 recovery 用当前通信模式再取消", async () => {
+  for (const agree of [true, false]) {
+    const t = setup();
+    const bodies = [];
+    t.sandbox.confirm = () => agree;
+    t.sandbox.bridgeFetch = async (url, opts) => {
+      assert(url.endsWith("/cancel"));
+      const body = JSON.parse(opts.body);
+      bodies.push(body);
+      return body.recovery
+        ? {ok: true, status: 200, json: async () => ({ok: true, still_billing: false, id: "job", status: "cancelled"})}
+        : {ok: false, status: 502, json: async () => ({ok: false, still_billing: true, error: "down", recovery_profile: "vpn-b"})};
+    };
+    await t.sandbox.requestCancel("job", t.context(), null);
+    assert.deepEqual(bodies, agree ? [{job_id: "job"}, {job_id: "job", recovery: true}] : [{job_id: "job"}]);
+    assert.equal(t.observed.alerts, agree ? 0 : 1);
+  }
+});
+
 test("普通网络错误不触发换路由的询问", async () => {
   const t = setup({pollSeq: [{ok: false, status: 502, json: async () => ({error: "x", recovery_profile: null})}]});
   t.sandbox.confirm = () => { throw new Error("must not ask"); };

@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 
-from . import config, local_nodes, modal_volume
+from . import config, local_nodes, modal_comm, modal_volume
 from .integrated_cache import LocalCache
 from .modal_app.generation_contract import digest, request_digest, required_models, SNAPREF_FILES, SOCKETS, STYLE_ASSET, runtime_identity
 from .modal_app.tensor_codec import identify, encode_raw
@@ -61,8 +61,7 @@ def check_style_batch_snapref(path=None):
 def read_runtime_health(cfg, modal_sdk=None):
     """Authenticated CPU-only runtime check; never spawn or deploy a worker."""
     if modal_sdk is None:
-        import modal as modal_sdk
-    modal_volume.apply_token(cfg)
+        modal_sdk = modal_comm.sdk(cfg)
     control = modal_sdk.Function.from_name(cfg["modal_app_name"], "integrated_control")
     health = control.remote("health", {})
     if not isinstance(health, dict):
@@ -146,9 +145,9 @@ def select_gpu_tier(tier, deployed_tiers, batch_size):
 
 class Client:
     def __init__(self, cfg=None, recovery=False):
-        import modal
-        self.modal = modal
+        # This config snapshot fixes the VPN profile for the whole job.
         self.cfg = cfg if cfg is not None else config.load_config()
+        modal = modal_comm.sdk(self.cfg)
         app = self.cfg["modal_app_name"]
         if recovery:
             self.control, self.health = read_runtime_health(self.cfg, modal)
@@ -157,7 +156,6 @@ class Client:
             # Reserve validates this exact fingerprint against the deployed
             # runtime BEFORE staging or spawning. No separate health RPC per job.
             self.health = expected_runtime(self.cfg)
-            modal_volume.apply_token(self.cfg)
             self.control = modal.Function.from_name(app, "integrated_control")
         tier = self.cfg.get("gpu_tier")
         if not recovery and tier not in ("auto", "cheap", "primary", "top"):
@@ -299,6 +297,21 @@ class Client:
         if state in ("completed", "received"):
             return client._receive(jid, dg, remote)
         raise RuntimeError("Existing job " + jid + " is " + state + "; recovery never submits GPU work")
+
+    @classmethod
+    def cancel(cls, jid, cfg=None):
+        """Explicitly cancel an existing job on the currently selected route. Never submits."""
+        cache = LocalCache(config._config_path().parent / "integrated")
+        job = cache.lookup(jid)
+        client = cls(cfg, recovery=True)
+        if client.remote_identity != job["remote"]:
+            raise RuntimeError("Cancellation requires the original Modal app and Transfer Volume")
+        remote = client.call("cancel", dict(job_id=jid, digest=job["digest"]))
+        if not remote:
+            return {"status": "not_found"}
+        if remote["status"] in _TERMINAL:
+            cache.status(jid, job["digest"], remote["status"])
+        return {"status": remote["status"]}
 
     def generate(self, request, encoded, history=(), accepted=None, progress=None,
                  started_at=None, refresh_ids=None):

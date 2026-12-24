@@ -33,6 +33,7 @@ function _locale() {
 // =====================================================================
 const I18N = {
   // —— Setup 部署对话框 ——
+  "dlg.comm.title":   { zh: "通信モード", en: "Communication mode" },
   "dlg.title":        { zh: "☁️ 部署到 Modal", en: "☁️ Deploy to Modal" },
   "dlg.intro":        { zh: "全程在 ComfyUI 里完成,不用开终端。需要 Modal token(免费注册,每月送 $30):",
                         en: "All inside ComfyUI, no terminal. Needs a Modal token (free signup, $30/month free):" },
@@ -1566,9 +1567,9 @@ function noteRunning(rec, pData) {
 //   号称 fail-closed、实际 fail-open。三处各写一份时对 {error} 的处理也各不相同
 //   (跳过 / 清零 / 当成确认),重复代码的维护成本直接变成了 bug,所以收成这一份。
 // job 执行失败的响应也带 error,但同时有 status:"failed" —— 那是终态,如实返回,不当瞬态。
-async function probeJobStatus(jobId) {
+async function probeJobStatus(jobId, recovery = false) {
   try {
-    const r = await bridgeFetch(`/modal_bridge/poll?job_id=${encodeURIComponent(jobId)}`,
+    const r = await bridgeFetch(`/modal_bridge/poll?job_id=${encodeURIComponent(jobId)}${recovery ? "&recovery=1" : ""}`,
                                 { background: true });
     const d = await r.json().catch(() => ({}));
     if (!r.ok || !d || typeof d.status !== "string" || !d.status) {
@@ -2709,7 +2710,8 @@ async function recoverOneTracked(pending, settingSec) {
     if (await gate.settled()) return;
     // 临时错误只能重试,绝不能借机结束这张卡(见函数头注释)。判据与主轮询同一份:
     // 以前这里只防 throw,502 {error} 会一路落到下面、把 not_found 连续计数清零。
-    const probe = await probeJobStatus(jobId);
+    // 恢复 = 按当前选中的通信模式观察同一个 job(原来的 VPN 可能已不可用);从不重新提交
+    const probe = await probeJobStatus(jobId, true);
     if (await gate.settled()) return;   // 取消时在途的 poll 回来:别再改卡片(F-P2-1)
     if (probe.transient) {
       log("recover poll transient (will retry)", probe.data || probe.error);
@@ -3202,6 +3204,12 @@ async function openDeployDialog() {
     </div>
 
     <div style="${groupCss}">
+      <div style="${groupHeadCss}"><span style="${groupBarCss}"></span>${t("dlg.comm.title")}</div>
+      <div id="mb-dep-comm" role="radiogroup" aria-label="${t("dlg.comm.title")}"
+           style="display:flex;flex-wrap:wrap;gap:6px 16px;"></div>
+    </div>
+
+    <div style="${groupCss}">
       <div style="${groupHeadCss}"><span style="${groupBarCss}"></span>${t("dlg.grp.conn")}</div>
       <label style="${labelCss}">Workspace <span style="${hintCss}">${t("dlg.ws.hint")}</span></label>
       <input id="mb-dep-ws" type="text" style="${inputCss}" value="${escHtml(cfg.modal_workspace || "")}" placeholder="your-workspace">
@@ -3303,8 +3311,37 @@ async function openDeployDialog() {
     const tierNow = tierOf(cfg);
     const sel = panel.querySelector("#mb-dep-gputier");
     if ([...sel.options].some((o) => o.value === tierNow)) sel.value = tierNow;
+    renderComm();
   };
   overlay._applyCfg = applyCfg;
+
+  // 通信模式:NAS 上登记的 VPN profile 单选。只存本机配置、立即保存,与部署无关;没选中就保持未选。
+  const commEl = panel.querySelector("#mb-dep-comm");
+  const renderComm = () => {
+    const names = Array.isArray(cfg.communication_profiles) ? cfg.communication_profiles : [];
+    commEl.innerHTML = names.map((n) =>
+      `<label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+         <input type="radio" name="mb-dep-comm" value="${escHtml(n)}"${n === cfg.communication_profile ? " checked" : ""}>
+         <span>${escHtml(n)}</span>
+       </label>`).join("");
+  };
+  renderComm();
+  commEl.onchange = async (ev) => {
+    const name = ev.target.value;
+    try {
+      const r = await bridgeFetch("/modal_bridge/config", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ communication_profile: name }),
+      });
+      if (!r.ok) throw await httpError(r, "config");
+      cfg = { ...cfg, communication_profile: name };
+    } catch (e) {
+      renderComm();       // 没存进去就退回实际生效的那个
+      statusEl.textContent = t("set.save_failed", { msg: String(e) });
+      statusEl.style.color = "#f87171";
+      err("save communication profile failed", e);
+    }
+  };
 
   // AIGC Studio 交付配置默认折叠(大多数人用不到);已配置过则自动展开。
   // 输入框折叠时仍在 DOM 里,提交 payload 照常读取。

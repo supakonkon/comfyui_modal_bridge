@@ -13,9 +13,9 @@ import urllib.error
 import urllib.request
 
 try:
-    from .bridge_client import _open_http
+    from .bridge_client import _is_modal_url, _modal_comm, _open_http
 except ImportError:   # CLI / 测试把插件目录直接放进 sys.path
-    from bridge_client import _open_http
+    from bridge_client import _is_modal_url, _modal_comm, _open_http
 
 
 class HealthUnavailable(RuntimeError):
@@ -73,7 +73,9 @@ def fetch(cfg: dict, timeout: float = 20) -> dict:
         # ⚠ 不能用裸 urlopen:默认的重定向处理会把 X-Bridge-Key 原样带去跳转目标,跨域也照带
         #   (2026-09-26 review 用两个本地服务实测)。_open_http 只跟同源重定向,与 bridge_client /
         #   mcp_server 同一道守卫。
-        with _open_http(req, timeout=timeout) as r:
+        # 发往 Modal 的走通信子进程,经路由固定在 cfg 快照里的 VPN profile(issue #8)。
+        comm = _modal_comm() if _is_modal_url(req.full_url) else None
+        with (comm.open_url(cfg, req, timeout) if comm else _open_http(req, timeout=timeout)) as r:
             return interpret(r.status, r.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
         return interpret(e.code, e.read().decode("utf-8", "replace") if e.fp else "")

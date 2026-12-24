@@ -13,8 +13,8 @@ POST 走 body 的 auth_key;云端仍兼容旧的 ?key=,但本客户端不再往 
 大文件:worker 把 >阈值 的产物写 Volume,状态里给 volume_path;本客户端经云端
 /fetch 端点(0.7.3+)流式下载,不需要 modal token。
 
-网络:云端是外网地址,walk 系统代理(env http_proxy/https_proxy)—— 与 mcp_server 的
-localhost 直连策略相反,勿混用。
+网络:在插件目录里使用时,发往 Modal 的请求一律交给通信子进程(modal_comm,走 NAS 配置里选定的
+VPN profile,没有直连兜底)。只有把本文件单独 vendor 到别处时才走系统代理(env http_proxy/https_proxy)。
 """
 import base64
 import errno
@@ -170,8 +170,29 @@ class _SameOriginRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def _modal_comm():
+    """通信子进程的客户端(issue #8)。旁边没有 modal_comm/ = 本文件被单独 vendor 到别处,返回 None;
+    目录在却 import 不了则照常抛错 —— 绝不能因此退回直连。"""
+    if not (Path(__file__).resolve().parent / "modal_comm").is_dir():
+        return None
+    if __package__:
+        from . import modal_comm
+    else:
+        import modal_comm
+    return modal_comm
+
+
+def _is_modal_url(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url).hostname or "").rstrip(".").lower()
+    return host.endswith((".modal.run", ".modal.com")) or host in ("modal.run", "modal.com")
+
+
 def _open_http(req, timeout):
     _assert_http_url(req.full_url)
+    if _is_modal_url(req.full_url):
+        comm = _modal_comm()
+        if comm is not None:
+            return comm.open_url(comm.load_nas_config(), req, timeout)
     # 保留默认 ProxyHandler(继承系统代理)，不修改进程全局 opener。
     return urllib.request.build_opener(_SameOriginRedirect()).open(req, timeout=timeout)
 

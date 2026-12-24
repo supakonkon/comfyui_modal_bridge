@@ -23,7 +23,6 @@ deploy.py — comfyui_modal_bridge 命令行部署(简化版)
 import argparse
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -32,16 +31,21 @@ MODAL_APP_DIR = HERE / "modal_app"
 
 sys.path.insert(0, str(HERE))
 import local_nodes  # noqa: E402  (Volume 上私有节点的依赖清单)
+import modal_comm  # noqa: E402  (唯一的 Modal 通信边界,见 docs/COMMUNICATION_PROFILES.md)
 import modal_volume  # noqa: E402  (部署成功后记下镜像里的私有节点依赖)
 import node_sync  # noqa: E402  (复用 deploy_env / secret_upsert_cmd / gen_bridge_key)
 
 DEFAULT_APP_NAME = "comfyui-bridge"
 
 
-def run(cmd, **kw):
+def run(cfg, cmd, **kw):
     # 凭据打码后再回显(secret 命令的 argv 里是明文 token,见 node_sync.redact_cmd)
     print(f"$ {node_sync.redact_cmd(cmd)}")
-    return subprocess.run(cmd, **kw).returncode
+    try:
+        return modal_comm.run_cli(cfg, cmd, on_line=lambda line: print(line, end="", flush=True), **kw)
+    except modal_comm.CommError as e:
+        print(f"✗ [{e.kind}] {e}")
+        return 1
 
 
 def _persist(cfg_mod, updates: dict) -> None:
@@ -83,12 +87,10 @@ def main():
                     help="云端 ComfyUI 版本 tag(不传:comfyui_tag_pin > 本机版本 > 上次部署的 comfyui_tag)")
     args = ap.parse_args()
 
-    try:
-        import modal  # noqa
-        print(f"✓ modal {modal.__version__}")
-    except ImportError:
-        print("✗ modal 没装。先 pip install modal")
+    if not modal_comm.available():
+        print("✗ modal(含 api-proxy-support)没装。先 pip install -r requirements.txt")
         sys.exit(1)
+    print(f"✓ modal {modal_comm.sdk_version()}")
 
     # 组 config(复用已有的,补齐这次的)。读写都走 config 模块 —— 以前读用硬编码的
     # 硬编码路径、写用 write_text,路径在两处各写一遍,迟早漂移到读一个文件写另一个。
@@ -181,7 +183,7 @@ def main():
     # ④ Secret 放在所有可能中止的检查之后、modal deploy 之前(契约 C16);合并更新,只写这次有值的键 ——
     #    以前 --force 整份重建,本机 config 里没有的 HF / comfy.org / AIGC 凭据被一起抹掉。
     print("\n== 更新 Modal Secret ==")
-    rc = run(node_sync.secret_upsert_cmd(
+    rc = run(cfg, node_sync.secret_upsert_cmd(
                  cfg,
                  cfg.get("hf_token", ""),
                  cfg.get("civitai_token", ""),
@@ -203,7 +205,7 @@ def main():
     _persist(cfg_mod, {contract.AIGC_PUSHED_FIELD: sorted(set(_old) | set(_now))})
 
     print("\n== 部署(首次拉镜像约 3-5 分钟)==")
-    rc = run(node_sync.deploy_command(), cwd=str(MODAL_APP_DIR), env=env)
+    rc = run(cfg, node_sync.deploy_command(), cwd=str(MODAL_APP_DIR), env=env)
     if rc != 0:
         print("✗ deploy 失败")
         sys.exit(rc)

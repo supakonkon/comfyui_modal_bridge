@@ -11,13 +11,12 @@ import json
 import mimetypes
 import re
 import secrets
-import subprocess
 import time
 import traceback
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import aiohttp
 from aiohttp import web
 
 from . import categories
@@ -25,10 +24,13 @@ from . import config as cfg_mod
 from . import contract
 from . import local_nodes
 from . import modal_client
+from . import modal_comm
 from . import modal_volume
 from . import model_deps
 from . import node_sync
 from . import workflow_check
+from .modal_comm import jobs as job_routes
+from .private_json import atomic_write_json
 from .result_receipts import RECEIPT_MAX_AGE_S, ResultReceipts
 
 
@@ -593,7 +595,7 @@ async def _write_results(final: dict, job_id: str, subfolder: str, cfg: dict) ->
         outputs.append({"filename": fn, "subfolder": subfolder,
                         "type": "output", "size_bytes": size})
     elif image_url:
-        async with aiohttp.ClientSession() as s:
+        async with modal_comm.session(cfg) as s:
             async with s.get(image_url) as r:
                 if r.status >= 400:
                     raise RuntimeError(f"download {image_url} failed: {r.status}")
@@ -752,10 +754,18 @@ async def _cloud_error_text(r) -> str:
 _TAIL_ON_FAIL = 40
 
 
-async def _run_streamed(resp: web.StreamResponse, cmd: list[str], cwd: str, env: dict) -> int:
-    """跑一个命令,stdout/stderr 实时流式回前端,返回 returncode(找不到可执行文件返回 127)。
-    用线程 + subprocess.Popen(不走 asyncio 子进程)——避免 Windows 上事件循环不支持
-    子进程(SelectorEventLoop → NotImplementedError)的坑,Mac/Linux/Win 一致。
+def _job_routes_path() -> Path:
+    return cfg_mod._config_path().parent / "communication_jobs.json"
+
+
+def _job_cfg(job_id: str, cfg: dict) -> dict:
+    """这个任务提交时固定的 VPN 路由(没有记录的任务用当前选择),见 modal_comm/jobs.py。"""
+    return job_routes.config_for(_job_routes_path(), job_id, cfg)
+
+
+async def _run_streamed(resp: web.StreamResponse, cmd: list[str], cwd: str, env: dict, cfg: dict) -> int:
+    """跑一条 modal CLI 命令,stdout/stderr 实时流式回前端,返回 returncode。
+    命令由通信子进程启动和管理(modal_comm.run_cli,走 cfg 里固定的 VPN 路由),本进程不直接起它。
 
     ⚠ 失败时把尾部若干行**同时 print 到 ComfyUI 控制台**。以前输出只写进 HTTP 流:
     前端拿到了完整内容,却只 console.log 一份、再截断成 72 字符闪过进度窗,最后抛一句
@@ -768,22 +778,16 @@ async def _run_streamed(resp: web.StreamResponse, cmd: list[str], cwd: str, env:
     tail: list[str] = []
 
     def work(emit):
-        try:
-            proc = subprocess.Popen(
-                cmd, cwd=cwd, env=env,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, bufsize=1, encoding="utf-8", errors="replace",
-            )
-        except FileNotFoundError:
-            emit(f"  ✗ 找不到可执行文件: {cmd[0]}\n")
-            return 127
-        for line in proc.stdout:
+        def on_line(line):
             tail.append(line)
             if len(tail) > _TAIL_ON_FAIL:
                 tail.pop(0)
             emit(line)
-        proc.wait()
-        return proc.returncode
+        try:
+            return modal_comm.run_cli(cfg, cmd, cwd=cwd, env=env, on_line=on_line)
+        except modal_comm.CommError as e:
+            on_line(f"✗ {e}\n")
+            return 1
 
     rc = await _run_blocking_streamed(resp, work)
     if rc != 0 and tail:
@@ -1091,7 +1095,7 @@ async def _ensure_modal(resp: web.StreamResponse) -> int:
     await _emit(resp, "== ✗ 未检测到 modal 包 ==\n")
     await _emit(resp, "   本插件的依赖由 ComfyUI Manager 在安装时装。手动 clone 进 custom_nodes 的话,\n")
     await _emit(resp, "   在 ComfyUI 用的那个 Python 环境里装一次即可:\n\n")
-    await _emit(resp, "       <ComfyUI 的 python> -m pip install -U modal\n\n")
+    await _emit(resp, "       <ComfyUI 的 python> -m pip install -r <插件目录>/requirements.txt\n\n")
     await _emit(resp, "   装完重启 ComfyUI 再点部署。(也可以在 Manager 里卸载后重装本插件,依赖会自动装上)\n")
     return 1
 
@@ -1140,7 +1144,7 @@ async def _auto_redeploy_for_local_reqs(resp: web.StreamResponse) -> int:
         rc = await _run_streamed(
             resp, node_sync.deploy_command(),
             cwd=str(node_sync.MODAL_APP_DIR),
-            env=node_sync.deploy_env(latest_cfg),
+            env=node_sync.deploy_env(latest_cfg), cfg=latest_cfg,
         )
     if rc == 0:
         final_cfg = cfg_mod.load_config()
@@ -1190,7 +1194,7 @@ async def _fetch_cloud_node_info(cfg: dict) -> tuple[dict | None, str]:
     """读云端 /health 报的节点清单 → (info, "");读不到 → (None, 原因)。原因会原样给前端看
     (cloud_unchecked),所以要是一句能看懂的话,不能是空串。"""
     try:
-        async with aiohttp.ClientSession() as session:
+        async with modal_comm.session(cfg) as session:
             info = await modal_client.list_nodes(session, cfg)
     except Exception as e:
         return None, (str(e) or type(e).__name__)
@@ -1433,7 +1437,7 @@ async def _deploy_locked(resp: web.StreamResponse, body: dict, token_id: str,
     rc = await _run_streamed(
         resp, node_sync.secret_upsert_cmd(cfg, hf_token, civitai_token, bridge_key,
                                           comfy_api_key, aigc_base_url, aigc_bypass, clear=_clear),
-        cwd=cwd, env=env,
+        cwd=cwd, env=env, cfg=cfg,
     )
     if rc != 0:
         await _emit(resp, "== ✗ secret 创建失败(token 可能无效)==\n")
@@ -1448,7 +1452,7 @@ async def _deploy_locked(resp: web.StreamResponse, body: dict, token_id: str,
 
     # 3.2) modal deploy
     await _emit(resp, "\n== modal deploy(首次拉镜像约 3-5 分钟,别关窗口)==\n")
-    rc = await _run_streamed(resp, node_sync.deploy_command(), cwd=cwd, env=env)
+    rc = await _run_streamed(resp, node_sync.deploy_command(), cwd=cwd, env=env, cfg=cfg)
     if rc != 0:
         await _emit(resp, "== ✗ modal deploy 失败 ==\n")
         return rc, ()
@@ -1458,9 +1462,33 @@ async def _deploy_locked(resp: web.StreamResponse, body: dict, token_id: str,
     _final = contract.merge_after_deploy(_base_cfg, _deploy_updates, cfg_mod.load_config())
     _final["local_node_reqs_deployed_hash"] = _local_reqs_hash
     cfg_mod.save_config(_final)
+    _final = modal_comm.with_route_of(_final, cfg)   # 这次部署从头到尾走同一条路由
     await asyncio.to_thread(modal_volume.record_deployed_reqs, _final, _local_reqs)
     await _emit(resp, f"\n== ✓ config 已写入(endpoint={endpoint_base})==\n")
     return 0, (_final, endpoint_base, cwd, env)
+
+
+def _runtime_error(exc: Exception) -> str:
+    """proxy / Modal 认证 / 部署版本不一致要分得清。这两类消息是我们自己写的或已脱敏;其它只给类型名。"""
+    if isinstance(exc, modal_comm.CommError):
+        return f"[{exc.kind}] {exc}"
+    return str(exc) if type(exc) is RuntimeError else type(exc).__name__
+
+
+def _cancel_integrated(job_id: str, cfg: dict) -> dict | None:
+    """标准 Queue 任务的显式取消,走当前选中的路由。不是本机的 integrated 任务返回 None。"""
+    if not re.fullmatch(r"[0-9a-f]{64}", job_id):
+        return None
+    from .integrated_client import Client, LocalCache
+    root = cfg_mod._config_path().parent / "integrated"
+    if not (root / "cache.sqlite3").is_file():
+        return None
+    try:
+        LocalCache(root).lookup(job_id)
+    except ValueError:
+        return None
+    return Client.cancel(job_id, cfg)
+
 
 def _check_integrated_runtime(cfg):
     # Import lazily: legacy routes never need CPU tensor codecs to check health.
@@ -1478,7 +1506,7 @@ async def _deploy_verify(resp: web.StreamResponse, cfg: dict, endpoint_base: str
     _not_found = None
     for _attempt in range(_HEALTH_404_TRIES):
         try:
-            async with aiohttp.ClientSession() as s:
+            async with modal_comm.session(cfg) as s:
                 h = await modal_client.health(s, cfg)
             _record_health(endpoint_base, isinstance(h, dict) and h.get("healthy"))
             await _emit(resp, f"== ✓ /health: {h} ==\n")
@@ -1507,7 +1535,7 @@ async def _deploy_verify(resp: web.StreamResponse, cfg: dict, endpoint_base: str
     try:
         integrated = await asyncio.to_thread(_check_integrated_runtime, cfg)
     except Exception as e:
-        await _emit(resp, f"== ✗ Integrated runtime verification failed: {type(e).__name__} ==\n")
+        await _emit(resp, f"== ✗ Integrated runtime verification failed: {_runtime_error(e)} ==\n")
         return 1
     await _emit(resp, "== ✓ Integrated runtime: " + json.dumps(integrated, ensure_ascii=False) + " ==\n")
     await _emit(resp, "Legacy GPU node compatibility probe is separate (not run automatically).\n")
@@ -1634,15 +1662,24 @@ def _setup_routes():
             except Exception as e:
                 print(f"[modal_bridge] Local node fingerprint calculation skipped: {e}")
 
+        # 路由在提交前固定并落盘:之后的 poll / 取回 / 取消都按它走,改选择只影响下一个任务。
+        # 同一个 job_id 重交沿用第一次的路由。
+        pinned_id = caller_job_id or str(uuid.uuid4())
         try:
-            # ClientTimeout 是**每个请求**的上限(submit_job 自己也给每次 POST 传 60s),不是整个
+            cfg = await asyncio.to_thread(_job_cfg, pinned_id, cfg)
+            new_pin = await asyncio.to_thread(job_routes.pin, _job_routes_path(), pinned_id, cfg, atomic_write_json)
+        except Exception as e:
+            return web.json_response({"error": str(e)}, status=502)
+
+        try:
+            # timeout 是**每个请求**的上限(submit_job 自己也给每次 POST 传 60s),不是整个
             # 提交的上限:submit_job 的多次重试 + 退避(最坏几分钟)不会被这里截断(深度 review 核对)。
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
+            async with modal_comm.session(cfg, timeout=60) as session:
                 submit_result = await modal_client.submit_job(
                     session, cfg, workflow=prompt,
                     input_images=input_images or None, tier=tier, needs_gpu=needs_gpu,
                     gpu_class=gpu_class, local_nodes=local_digests or None,
-                    job_id=caller_job_id,
+                    job_id=pinned_id,
                 )
         except Exception as e:
             # 契约 C3:重试全部失败时 submit_job 抛 SubmitUnknown(带 .job_id)—— 任务**可能已经在
@@ -1653,6 +1690,10 @@ def _setup_routes():
                 print(f"[modal_bridge] ⚠ Submission outcome unknown job_id={unknown_id}: {e}")
                 return web.json_response({"error": str(e), "job_id": unknown_id,
                                           "outcome": "unknown"}, status=502)
+            # 确定没提交:不留路由记录,换了 VPN 再交时用新的选择(重交旧任务时不动它原来的记录)
+            with contextlib.suppress(Exception):
+                if new_pin:
+                    await asyncio.to_thread(job_routes.unpin, _job_routes_path(), pinned_id, atomic_write_json)
             return web.json_response({"error": str(e)}, status=502)
 
         job_id = submit_result.get("id")
@@ -1686,8 +1727,13 @@ def _setup_routes():
 
         cfg = cfg_mod.load_config()
         url = modal_client._endpoint(cfg["modal_endpoint_base"], "status")
+        # recovery=1:明确的恢复操作,按**当前选中**的 profile 观察同一个 job_id(原来的 VPN 可能已经不可用);
+        # 查通之后任务改挂到这条路由。只观察,从不提交。
+        recovery = request.query.get("recovery") == "1"
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            if not recovery:
+                cfg = await asyncio.to_thread(_job_cfg, job_id, cfg)
+            async with modal_comm.session(cfg, timeout=15) as session:
                 async with session.get(url, params={"job_id": job_id}, allow_redirects=False,
                                        headers={"X-Bridge-Key": modal_client._key(cfg)}) as r:
                     # 契约 C4(2026-10-05 深度 review):以前不看状态码,云端 401 的 {"error"} 原样
@@ -1702,8 +1748,10 @@ def _setup_routes():
                                 "error": await _cloud_error_text(r) or f"云端 /status 返回 HTTP {r.status}"}
                     else:
                         data = await r.json(content_type=None)
+            if recovery and contract.is_safe_job_id(job_id):
+                await asyncio.to_thread(job_routes.pin, _job_routes_path(), job_id, cfg, atomic_write_json)
         except Exception as e:
-            return web.json_response({"error": str(e)}, status=502)
+            return web.json_response({"error": str(e), "kind": getattr(e, "kind", None)}, status=502)
         # 只在 status 变化时记日志(poll 高频,避免刷屏);终态 failed 把 error 也记上。
         # 这样即使前端超时/放弃,ComfyUI 日志里也能看到 job 走到了哪一步、为何失败。
         st = data.get("status") if isinstance(data, dict) else None
@@ -1770,6 +1818,10 @@ def _setup_routes():
             ).strftime("%Y-%m-%d")
         except (KeyError, TypeError, ValueError, OverflowError, OSError):
             return web.json_response({"error": "invalid completed_at"}, status=400)
+        try:
+            cfg = await asyncio.to_thread(_job_cfg, job_id, cfg)     # 任务自己的 VPN 路由
+        except Exception as e:
+            return web.json_response({"error": str(e)}, status=502)
         signature = hashlib.sha256(json.dumps([
             final, subfolder, cfg.get("modal_endpoint_base"), cfg.get("modal_volume_name"),
         ], sort_keys=True).encode()).hexdigest()
@@ -2421,7 +2473,7 @@ def _setup_routes():
                     return rc
 
                 rc = await _run_streamed(resp, node_sync.deploy_command(), cwd=cwd,
-                                         env=node_sync.deploy_env(cfg))
+                                         env=node_sync.deploy_env(cfg), cfg=cfg)
                 if rc == 0:
                     final_cfg = cfg_mod.load_config()
                     final_cfg["local_node_reqs_deployed_hash"] = reqs_hash
@@ -2513,7 +2565,13 @@ def _setup_routes():
             return web.json_response({"error": "job_id (string) required"}, status=400)
         cfg = cfg_mod.load_config()
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            integrated = await asyncio.to_thread(_cancel_integrated, job_id, cfg)
+            if integrated is not None:
+                done = integrated["status"] in ("cancelled", "failed", "completed", "received", "not_found")
+                return web.json_response({**integrated, "ok": done, "still_billing": not done})
+            if body.get("recovery") is not True:        # 同 /poll:明确恢复时才改用当前选中的 profile
+                cfg = await asyncio.to_thread(_job_cfg, job_id, cfg)
+            async with modal_comm.session(cfg, timeout=15) as session:
                 result = await modal_client.cancel(session, cfg, job_id)
         except Exception as e:
             # 取消请求没送到 / 没回来,或云端回了 401 / 非 2xx / 非 JSON(modal_client.cancel 一律抛错):
@@ -2558,7 +2616,7 @@ def _setup_routes():
                 "ok": True, **_cached_health(_limited_endpoint()), "limited": True,
                 "detail": "非本机访问未带有效 capability:只给最近一次检查的结论(10 分钟内、同一 endpoint),"
                           "不查询云端"})
-        async with aiohttp.ClientSession() as s:
+        async with modal_comm.session(cfg) as s:
             try:
                 h = await modal_client.health(s, cfg)
                 _record_health(cfg.get("modal_endpoint_base"), isinstance(h, dict) and h.get("healthy"))
@@ -2567,7 +2625,7 @@ def _setup_routes():
                         integrated = await asyncio.to_thread(_check_integrated_runtime, cfg)
                     except Exception as exc:
                         return web.json_response({"ok": False, "modal": h,
-                            "error": "Integrated runtime check failed: " + type(exc).__name__}, status=502)
+                            "error": "Integrated runtime check failed: " + _runtime_error(exc)}, status=502)
                     return web.json_response({"ok": True, "modal": h, "integrated": integrated})
                 return web.json_response({"ok": True, "modal": h})  # Never echo config.
             except Exception as e:
@@ -2580,7 +2638,7 @@ def _setup_routes():
         用于:连不上云端时区分'Modal 平台故障'还是'你没部署';启动时主动预警。
         返回 {ok, state}  state ∈ operational/degraded/downtime/maintenance/unknown。"""
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as s:
+            async with modal_comm.session(cfg_mod.load_config(), timeout=8) as s:
                 async with s.get("https://status.modal.com/index.json") as r:
                     data = await r.json(content_type=None)
             state = data.get("data", {}).get("attributes", {}).get("aggregate_state", "unknown")
@@ -2616,7 +2674,7 @@ def _setup_routes():
         # 快速单次直查(不走 health 的 3×10s 重试,避免点 Modal 卡 30s 无反应)。
         url = modal_client._endpoint(cfg["modal_endpoint_base"], "health")
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6)) as s:
+            async with modal_comm.session(cfg, timeout=6) as s:
                 async with s.get(url, headers={"X-Bridge-Key": modal_client._key(cfg)},
                                  allow_redirects=False) as r:   # 不带 key 跟随重定向,见 modal_client 顶部
                     if r.status == 200:
@@ -2646,6 +2704,10 @@ def _setup_routes():
             else:
                 err_kind = "timeout"
                 print("[modal_bridge] version check: health check timed out (local network / no cloud deployment / platform outage)")
+        except modal_comm.CommError as e:
+            # VPN / proxy 的问题单独归因,别说成「没部署」或「Modal 故障」
+            err_kind = e.kind if e.kind in e.PROXY else "unreachable"
+            print(f"[modal_bridge] version check: {e}")
         except Exception as e:
             err_kind = "unreachable"
             print(f"[modal_bridge] version check: health endpoint unreachable ({e})")

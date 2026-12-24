@@ -3,7 +3,9 @@
 # Manager 读 requirements.txt，ComfyUI Registry 读 pyproject。
 aiohttp
 pyyaml
-modal
+# 精确版本:gRPC 与 Blob HTTP 都支持 HTTP CONNECT proxy、且仍支持 Python 3.10 的最后一个 stable。
+# 升级前按 docs/COMMUNICATION_PROFILES.md 的「SDK版」复核。
+modal[api-proxy-support]==1.6.4
 numpy
 zstandard
 lz4

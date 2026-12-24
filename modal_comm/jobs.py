@@ -30,13 +30,15 @@ def _key(path, job_id):
     return str(path), job_id
 
 
-def pin(path: Path, job_id: str, cfg: dict, write) -> None:
-    """Record cfg's route for job_id. write is private_json.atomic_write_json."""
+def pin(path: Path, job_id: str, cfg: dict, write) -> bool:
+    """Record cfg's route for job_id; True if the job had none. write is private_json.atomic_write_json."""
     resolve(cfg)
     snapshot = with_route_of({}, cfg)
     with _lock:
+        if _snapshots.get(_key(path, job_id)) == snapshot:
+            return False
         jobs = _load(path)
-        jobs.pop(job_id, None)
+        new = jobs.pop(job_id, None) is None
         jobs[job_id] = {"profile": snapshot[PROFILE_KEY], "at": time.time()}
         for old in list(jobs)[:-_MAX]:
             del jobs[old]
@@ -44,6 +46,7 @@ def pin(path: Path, job_id: str, cfg: dict, write) -> None:
         _snapshots[_key(path, job_id)] = snapshot
         for old in list(_snapshots)[:-_MAX]:
             del _snapshots[old]
+        return new
 
 
 def unpin(path: Path, job_id: str, write) -> None:

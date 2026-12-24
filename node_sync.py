@@ -1482,10 +1482,10 @@ def python_executable() -> str:
 
 
 def modal_available() -> bool:
-    """ComfyUI 内嵌 Python 里能不能 import modal。"""
+    """ComfyUI 内嵌 Python 里能不能 import modal 和它的 proxy extra(只 import,不连接)。"""
     try:
         r = subprocess.run(
-            [sys.executable, "-c", "import modal; print(modal.__version__)"],
+            [sys.executable, "-c", "import modal, aiohttp_socks, python_socks; print(modal.__version__)"],
             capture_output=True, text=True, timeout=20,
         )
         return r.returncode == 0

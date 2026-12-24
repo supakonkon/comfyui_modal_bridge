@@ -458,7 +458,7 @@ def open_url(cfg, req, timeout):
             raise ValueError(str(e)) from None
         if e.sent:
             raise
-        raise urllib.error.URLError(NotSent(str(e))) from e
+        raise urllib.error.URLError(NotSent(f"Tunnel connection failed: {e}")) from e
     if status >= 300:
         raise urllib.error.HTTPError(req.full_url, status, f"HTTP {status}", headers, body)
     return _UrlResponse(status, headers, body)

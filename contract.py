@@ -22,7 +22,7 @@ _SAFE_JOB_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 # 专用输入框 → /deploy,只写 0600 的 config.json,不经这里、也不进 comfy.settings.json。
 PUBLIC_CONFIG_WRITE_FIELDS = frozenset({
     "gpu_tier", "enable_snapshot", "use_sage_attention", "cpu_tier_when_no_model",
-    "aigc_studio_base_url",
+    "aigc_studio_base_url", "communication_profile",
 })
 
 
@@ -50,7 +50,19 @@ def public_config(cfg: dict) -> dict:
     safe["has_civitai_token"] = bool(safe.get("civitai_token"))
     for k in SECRET_CONFIG_FIELDS + _INTERNAL_CONFIG_FIELDS:
         safe.pop(k, None)
+    # 浏览器只拿名字:endpoint 是内网地址,映射里还可能有 proxy 凭据。
+    safe["communication_profiles"] = _profile_names(cfg)
+    if safe.get("communication_profile") not in safe["communication_profiles"]:
+        safe["communication_profile"] = ""       # 未登记 = 未选中,不替用户挑一个
     return safe
+
+
+def _profile_names(cfg: dict) -> list:
+    if __package__:
+        from . import modal_comm
+    else:
+        import modal_comm
+    return modal_comm.profile_names(cfg)
 
 
 def merge_after_deploy(base: dict, ours: dict, theirs: dict) -> dict:
@@ -191,6 +203,8 @@ def merge_public_config(current: dict, body: dict) -> dict:
         raise ValueError(f"这些字段不能经通用 config API 修改: {unknown}")
     if "gpu_tier" in body and body["gpu_tier"] not in ("auto", "cheap", "primary", "top"):
         raise ValueError("gpu_tier 非法")
+    if "communication_profile" in body and body["communication_profile"] not in _profile_names(current):
+        raise ValueError("communication_profile 未在 NAS 配置的 communication_profiles 里登记")
     for key in ("enable_snapshot", "use_sage_attention", "cpu_tier_when_no_model"):
         if key in body and not isinstance(body[key], bool):
             raise ValueError(f"{key} 必须是 boolean")

@@ -12,7 +12,7 @@ dependencies = [
     # ⚠ 必须声明在这里(和 requirements.txt),不能等到用户点部署时再自动 pip install:
     # ComfyUI Registry 明令「Runtime package installation through subprocess calls
     # is not permitted」,依赖统一由 ComfyUI Manager 装。
-    "modal",
+    "modal[api-proxy-support]==1.6.4",
     "numpy",
     "zstandard",
     "lz4",

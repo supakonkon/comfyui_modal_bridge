@@ -275,7 +275,8 @@ class IntegratedTest(unittest.TestCase):
                        _snapref_source=lambda _: {"mix.py": b"source"}, _result_path=lambda _: root / "result",
                        tempfile=types.SimpleNamespace(mkdtemp=make_source_dir),
                        progress_store=types.SimpleNamespace(put=types.SimpleNamespace(aio=put), get=store.get))
-            exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), env)
+            # 执行的是本仓库 integrated_service.py 里挑出来的函数(import 它需要真的 modal),没有外部输入
+            exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), env)  # noqa: S102
             job_key = env["_progress_key"](jid, dg, cid)
             identity = dict(job_id=jid, digest=dg)
             observed = []

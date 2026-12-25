@@ -28,3 +28,7 @@ Repository = "https://github.com/lynclee/comfyui_modal_bridge"
 PublisherId = "lynclee"
 DisplayName = "Modal Bridge — 云端 GPU 跑图 / Cloud GPU"
 Icon = ""
+
+# modal_app/ 的文件内容参与云端 runtime 指纹(integrated_client._code_id),为一个变量名改它会触发重新部署。
+[tool.ruff.lint.per-file-ignores]
+"modal_app/generation_contract.py" = ["E741"]

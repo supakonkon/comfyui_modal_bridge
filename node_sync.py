@@ -1498,7 +1498,7 @@ def modal_available() -> bool:
 # 镜像解释器版本。**这是 modal_app/modal_image.py 里 add_python= 的副本** ——
 # 不 import 那个模块是因为它 `import modal`,而宿主机不保证装了 modal
 # (整个 _ensure_modal 流程就是为此存在)。两处走散会让诊断说瞎话,
-# 改动时必须一起改。
+# test_core 有一条测试盯着它们一致。
 IMAGE_PYTHON_VERSION = "3.12"
 
 # pip 装包失败时的形态。现代 pip 会先打 `Collecting <pkg>`,再在该包的构建段落里报错;

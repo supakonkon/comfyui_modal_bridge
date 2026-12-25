@@ -192,7 +192,7 @@ comfyui_modal_bridge/
 ├── sync_models.py        命令行:本地模型整体同步到 Volume
 ├── deploy.py             简化命令行部署(不等价于 GUI [Modal Setup])
 ├── web/modal_bridge.js   前端按钮 + 进度卡片 + 同步流程
-├── tests/                按规格验证的自动测试(每个文件开头列出对应的规格)
+├── tests/test_core.py    核心纯函数单测
 ├── categories.py        工作流类别画像(图/视频:显存估算 + 超时)
 └── modal_app/
     ├── modal_app.py          Modal app(4 endpoint + GPU worker + CPU worker + 路由)
@@ -411,7 +411,7 @@ comfyui_modal_bridge/
 ├── sync_models.py        CLI: bulk-sync local models to the Volume
 ├── deploy.py             simplified CLI deploy (not equivalent to GUI [Modal Setup])
 ├── web/modal_bridge.js   frontend buttons + progress cards + sync flow
-├── tests/                automated tests of the specified behaviour (mapped at the top of each file)
+├── tests/test_core.py    unit tests for core pure functions
 └── modal_app/
     ├── modal_app.py          Modal app (4 endpoints + GPU worker + CPU worker + routing)
     ├── modal_image.py        image DSL (reads _custom_nodes_data, self-heals if absent)

@@ -153,7 +153,7 @@ const I18N = {
   "node.local_push_cancelled":{ zh: "已取消 —— 未推送私有节点,本次提交中止(避免云端静默跑旧代码)",
                         en: "Cancelled — private nodes were not pushed and the submission was aborted (prevents the cloud silently running stale code)." },
   // C5:所有保护性中止(DeployBlocked、自动部署被阻断 —— 最后一行 ✗ 含「已中止」)共用这一条。
-  // ⚠ 文案里别提 requirements:
+  // ⚠ 文案里别提 requirements(test_frontend_gives_the_blocked_auto_deploy_its_own_explanation 钉着):
   //   出路是处理原因后「推送到云端」,不是去查依赖清单。
   "node.auto_deploy_blocked": { zh: "部署被保护性中止(不是依赖装不上),已停止提交:\n\n{msg}\n\n这是插件为防止误删 / 误改云端节点而主动停下的,云端镜像没有改动。按上面的原因处理后,在 Modal 面板点「推送到云端」,完成后再提交。",
                         en: "Deploy stopped by a safety check (not a dependency failure); submission stopped:\n\n{msg}\n\nThe plugin stopped on purpose to avoid removing or changing cloud nodes by mistake; the cloud image is unchanged. Fix the cause above, click \"Push to cloud\" in the Modal panel, then submit again." },

@@ -451,9 +451,10 @@ def test_short_download_never_leaves_a_formal_file(monkeypatch, tmp_path):
 
     with pytest.raises(RuntimeError, match="incomplete"):
         asyncio.run(rt._write_results(_vol_state("job-s", 100), "job-s", "r", {}))
-    out = tmp_path / "output/r/job-s"
+    # 文件直接落在 subfolder(日期目录)里,名字由 daily_filename 生成 —— 按整个目录查,不猜名字
+    out = tmp_path / "output/r"
     assert passed == [100], "云端给的 size_bytes 没传给下载函数"
-    assert not (out / "clip.mp4").exists(), "半截文件以正式名留在 output/ 里"
+    assert out.is_dir() and list(out.iterdir()) == [], "半截文件以正式名留在 output/ 里"
     assert removed == []
 
 

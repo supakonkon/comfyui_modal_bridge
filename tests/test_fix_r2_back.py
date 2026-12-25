@@ -656,20 +656,24 @@ def test_deploy_verify_records_health(_isolate):
         async def write(self, b):
             pass
 
-    rc = asyncio.run(rt._deploy_verify(R(), {"modal_endpoint_base": "https://ws--app"}, "https://ws--app", ".", {}))
+    rc = asyncio.run(rt._deploy_verify(R(), harness._set_cfg(), "https://ws--app", ".", {}))
     assert rc == 0 and rt._LAST_HEALTH["healthy"] is True and rt._LAST_HEALTH["endpoint"] == "https://ws--app"
 
 
 def test_deploy_verify_records_404(monkeypatch, _isolate):
+    calls = []
+
     async def health(session, cfg):
+        calls.append(cfg["communication_profile"])
         raise hc_pkg.HealthUnavailable("not_deployed", "404")
     monkeypatch.setattr(mc_pkg, "health", health)
 
     class R:
         async def write(self, b):
             pass
-    rc = asyncio.run(rt._deploy_verify(R(), {"modal_endpoint_base": "https://ws--app"}, "https://ws--app", ".", {}))
+    rc = asyncio.run(rt._deploy_verify(R(), harness._set_cfg(), "https://ws--app", ".", {}))
     assert rc == 1 and rt._LAST_HEALTH["healthy"] is False
+    assert calls == ["vpn-a"] * rt._HEALTH_404_TRIES, "要真的问到 404 并重试,而不是在解析 VPN profile 时就失败"
 
 
 # ============================================================================

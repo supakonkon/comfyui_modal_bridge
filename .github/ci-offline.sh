@@ -14,7 +14,7 @@ sudo unshare --net -- bash -c '
   trap '"'"'rm -rf "$home"'"'"' EXIT
   chown "$SUDO_UID:$SUDO_GID" "$home"
   setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
-    env -i HOME="$home" PATH="$(dirname "$1"):/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 \
+    env -i HOME="$home" PATH="$(dirname "$1"):/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 COLUMNS=300 \
     MODAL_SERVER_URL=http://127.0.0.1:9 MODAL_CONFIG_PATH=/dev/null \
     MODAL_TOKEN_ID=ak-test-no-network MODAL_TOKEN_SECRET=as-test-no-network \
     "$@"

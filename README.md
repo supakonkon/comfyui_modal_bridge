@@ -4,6 +4,8 @@
 
 > Integrated runtime: generate using **Modal Generate** and the standard ComfyUI **Queue** button. The legacy **RunModal** toolbar button is retired; **Modal Setup** and the legacy backend remain. See [Integrated runtime](./INTEGRATED_RUNTIME.md). The original RunModal documentation below describes the legacy path.
 
+> **Deployment / CD (NAS + Modal):** [現行CD仕様・更新手順 / Deployment guide](./docs/DEPLOYMENT.md). GitHub CI does not deploy NAS or Modal; update the NAS checkout, then use Modal Setup only when cloud changes require it. Agent developers should follow this guide before deployment.
+
 > English | [中文](#chinese)
 
 **A ComfyUI Desktop plugin: push the current workflow to your own Modal Serverless GPU with one click; images / video / 3D flow back to your local canvas.** No good GPU locally, no terminal, no self-hosted cloud ComfyUI — install, enter a token once, click, done.

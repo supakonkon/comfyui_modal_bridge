@@ -135,7 +135,7 @@ def _call(path: str, body: dict | None = None, timeout: int = 120) -> dict:
 # job_id,agent 只能重交 —— 云端多一个孤儿任务。
 _SUBMIT_TIMEOUT_S = 420
 
-# 插件 /submit 的每个答复都带这个头(routes.py 的 _SUBMIT_ORIGIN_HEADER / _SUBMIT_ORIGIN,有测试对齐)。
+# 插件 /submit 的每个答复都带这个头(routes.py 的 _SUBMIT_ORIGIN_HEADER / _SUBMIT_ORIGIN,两处必须一致)。
 # 只凭它认「插件自己的答复」,不凭正文长得像不像(2026-10-05 codex review 0.8.59 P1):MCP 与 ComfyUI 之间
 # 隔着反向代理时,代理回的 504 {"error": …} 也是 JSON 对象,以前被当成插件的确定答复原样返回,job_id 丢了。
 _SUBMIT_ORIGIN_HEADER = "X-Modal-Bridge-Origin"

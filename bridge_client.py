@@ -76,7 +76,7 @@ class SubmitUnknown(BridgeError):
 
 
 # 与云端 modal_app._SAFE_JOB_ID / 本机 contract.is_safe_job_id 同一条规则(契约 C1)。本模块是零依赖、
-# 可整份 vendor 的单文件,不能 import 它们,所以自带一份,由 tests/test_fix_client.py 钉住字面量。
+# 可整份 vendor 的单文件,不能 import 它们,所以自带一份;改一处时要一起改。
 # 用在回执文件名里:job_id 会拼进 out_dir 下的路径,不合规的就不写回执。
 _SAFE_JOB_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
@@ -308,7 +308,7 @@ class BridgeClient:
 
     # ── 协议 ──
     # /run 的重试间隔(秒),条数 = 重试次数(共 1 + len 次尝试)。指数退避:网关 504 多半是
-    # run_endpoint 冷启动慢,紧接着重试大概率撞同一个冷容器。测试里置 0。
+    # run_endpoint 冷启动慢,紧接着重试大概率撞同一个冷容器。
     _SUBMIT_RETRY_DELAYS = (1.5, 3.0, 6.0)
 
     def submit(self, workflow: dict, *, input_images: list | None = None,
@@ -686,7 +686,7 @@ class BridgeClient:
     # 漏一个键 = 那个文件根本不进 payload,云端 ComfyUI 找不到它,报错长得像工作流参数错
     # 而不是"少传了素材"。2026-09-19 之前这里只有三个 LoadImage*,所以送不了视频/音频参考。
     # ⚠ 这张表在 routes.py 和 bridge_client.py 各有一份(本模块是零依赖、可被下游整份 vendor
-    #   的独立客户端,不能 import routes),由 test_input_file_nodes_identical_routes_and_client 钉死。
+    #   的独立客户端,不能 import routes),两处必须一致。
     _INPUT_FILE_NODES = {
         "LoadImage": ("image",),
         "LoadImageMask": ("image",),

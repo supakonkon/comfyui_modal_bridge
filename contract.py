@@ -1,8 +1,7 @@
 """
-contract.py — routes.py 的纯计算(无副作用,可单测)。
+contract.py — routes.py 的纯计算(无副作用)。
 
-routes.py 本身 import 不进测试(相对导入 + 依赖 ComfyUI 的 folder_paths),所以它那些
-「决定行为对错」的判断都抽到这里:版本/GPU 契约(compute_contract,直接决定前端会不会
+「决定行为对错」的判断都放在这里:版本/GPU 契约(compute_contract,直接决定前端会不会
 拦截 RunModal)、外部输入的合法性(is_safe_job_id)。
 """
 import posixpath
@@ -13,8 +12,7 @@ from urllib.parse import urlsplit
 # job_id 会拼进本地落盘路径(output/<subfolder>/<job_id>/)。云端产生的 id 是 uuid4
 # 或 AIGC Studio 的任务 UUID,都在这个字符集内;别的一律拒。
 # 首字符必须是字母或数字(契约 C1,2026-10-05 深度 review):"-x" 会被 CLI 当成选项,
-# "." 开头是隐藏目录。⚠ 与 modal_app/modal_app.py 的 _SAFE_JOB_ID 逐字一致,由
-# test_job_id_rule_identical_local_and_cloud 钉死。
+# "." 开头是隐藏目录。⚠ 与 modal_app/modal_app.py 的 _SAFE_JOB_ID 必须逐字一致。
 _SAFE_JOB_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 # 设置页可经通用 /config 写入的字段。**凭据一律不在此列** —— 这个 allowlist 存在的
 # 意义就是挡住"先改配置、再取 key"那类两步绕过,往里加密钥等于自己开口子。
@@ -267,8 +265,8 @@ def is_safe_output_path(job_id: str, path: str) -> bool:
     """产物的 Volume 路径是否落在本 job 的输出目录内。
 
     ⚠ 这份规则在云端 modal_app.fetch_endpoint 里另有一份逐字相同的实现(云端不能
-    import 本模块,它不在镜像的 add_local_python_source 名单里),由
-    test_output_path_jail_identical_local_and_cloud 钉死两边一致。
+    import 本模块,它不在镜像的 add_local_python_source 名单里),
+    改动时两边必须保持一致。
 
     为什么本地也要囚:routes 取回大文件时**绕过云端 endpoint、直连 Volume SDK**,
     云端那道校验管不到。而 volume_path 整个来自浏览器提交的 modal_state,伪造成

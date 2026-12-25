@@ -138,7 +138,7 @@ _GPU_VRAM_GB = {"L40S": 48, "A100-80GB": 80, "H100": 80, "H200": 141, "B200": 18
 _CHEAP_MARGIN_GB = 6  # 余量:估算 + 激活波动,est_vram 要比便宜卡显存低这么多才敢降档(防 OOM)
 
 # 云端各档排不到卡时的 fallback 链。**这是 modal_app/modal_app.py 里 _GPU_CHAIN 的副本**(云端不能
-# import 本模块,本模块也不能 import 那个 `import modal` 的文件),由 test_fix_routes 用 ast 抽两边比对。
+# import 本模块,本模块也不能 import 那个 `import modal` 的文件),两处必须一致。
 # 为什么要它(契约 C11,2026-10-05 深度 review):主档选 H200 时,云端排不到 H200 会落到 H100。
 # 以前按 H200 的 141G 判「放得下」,估算 110G 的工作流不升档 → 落到 H100 就 OOM。
 _GPU_FALLBACK_CHAIN = {
@@ -310,8 +310,6 @@ async def _sample_part_size(job_id: str, part: Path, total: int, label: str,
     速度慢和真挂住在一句静态文案下完全一样;而"已 45s 没有任何增长"是个能直接回答
     那个问题的观测值(2026-09-03 用户反馈:download 很慢感觉也像卡死)。
     """
-    # interval / window_s 是留给测试压缩时间的口子(真跑 0.5s / 10s;测试用 0.02s / 0.4s,
-    # 否则一条测试要 5 秒)。生产调用不传这两个参数。
     window: list[tuple[float, int]] = []          # (时刻, 已下载) 滑动窗口
     last_grow = asyncio.get_running_loop().time()
     last_size = -1
@@ -338,7 +336,7 @@ async def _sample_part_size(job_id: str, part: Path, total: int, label: str,
                 bps=bps, stalled_s=int(now - last_grow),
                 # 分母已知且在动才给 ETA;不给"∞"这种没用的显示
                 # max(1, ...):不足 1 秒的 ETA 被 int() 截成 0,而 0 在前端表示"未知" ——
-                # 于是"马上就好"会显示成"算不出来"(测试抓到)。
+                # 于是"马上就好"会显示成"算不出来"。
                 eta_s=max(1, int((total - done) / bps)) if (bps and total and total > done) else 0,
             )
             await asyncio.sleep(interval)
@@ -484,7 +482,7 @@ async def _write_results(final: dict, job_id: str, subfolder: str, cfg: dict) ->
 
     def _dedup(fn: str) -> str:
         """与 bridge_client.download_outputs._name 行为逐字一致(那份是独立可 vendor 的单文件,
-        不能 import 这里),test_dedup_identical_routes_and_bridge_client 钉死两边。"""
+        不能 import 这里),两处必须一致。"""
         if fn not in seen:
             seen.add(fn)
             return fn
@@ -630,7 +628,7 @@ def _fetch_finished(job_id: str, task: asyncio.Task) -> None:
 # 漏一个键 = 那个文件根本不进 payload,云端 ComfyUI 找不到它,报错长得像工作流参数错
 # 而不是"少传了素材"。2026-09-19 之前这里只有三个 LoadImage*,所以面板送不了视频/音频参考。
 # ⚠ 这张表在 routes.py 和 bridge_client.py 各有一份(后者是零依赖、可被下游整份 vendor 的
-#   独立客户端,不能 import 前者),由 test_input_file_nodes_identical_routes_and_client 钉死。
+#   独立客户端,不能 import 前者),两处必须一致。
 _INPUT_FILE_NODES = {
     "LoadImage": ("image",),
     "LoadImageMask": ("image",),
@@ -866,7 +864,7 @@ _ADMIN_REQUIRED_HEADER = "X-Modal-Bridge-Auth"
 # /submit 的每个答复都带这个头(2026-10-05 codex review 0.8.59 P1)。MCP 本地模式据此分辨「插件自己的答复」
 # 与「中间的反向代理 / 网关回的错」:以前只看正文是不是 JSON 对象,网关的 504 {"error": …} 也被当成插件的确定答复
 # 原样返回,job_id 与 outcome:unknown 都丢了 —— 而那时任务可能已经交上云端,agent 一重交就是双跑双计费。
-# 值与 mcp_server.py 的 _SUBMIT_ORIGIN 一致(有测试对齐)。
+# 值与 mcp_server.py 的 _SUBMIT_ORIGIN 必须一致。
 _SUBMIT_ORIGIN_HEADER = "X-Modal-Bridge-Origin"
 _SUBMIT_ORIGIN = "plugin-submit"
 
@@ -1197,7 +1195,7 @@ async def _auto_redeploy_for_local_reqs(resp: web.StreamResponse) -> int:
     return rc
 
 
-# 部署收尾验证 /health 时,404 重试几次、隔多久(测试里压成 0)。刚部署完 endpoint 偶尔要几秒才生效。
+# 部署收尾验证 /health 时,404 重试几次、隔多久。刚部署完 endpoint 偶尔要几秒才生效。
 _HEALTH_404_TRIES = 3
 _HEALTH_404_RETRY_S = 3.0
 

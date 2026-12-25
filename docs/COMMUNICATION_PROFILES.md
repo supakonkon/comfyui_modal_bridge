@@ -94,7 +94,7 @@ ComfyUIであり、対象外。`bridge_client.py` を**単体で別の機器へ�
 エラーになり、直接通信へは切り替わらない。端末で人が直接打つ `modal ...`（`modal token new`、
 `modal app logs`、`modal run snapshot_bench.py` など）はpluginを通らないので、この保護の対象外。GitHub、Danbooru、Comfy Registryへの通信も変更しない。
 
-通信経路を追加・変更するときは、この表も更新する。
+この表は `tests/test_comm.py::test_no_modal_entry_point_outside_the_communication_process` が検査する。
 
 ## SDK版
 
@@ -110,4 +110,4 @@ Python 3.10で使える最後の系列に属する（1.7系は3.11以上が必�
   そのためenvの検査だけでなくhookで止める。
 - deploy時の子プロセスはローカルの `git` だけ。multiprocessingのspawnは `modal serve` だけが使う。
 
-版を上げるときは上の経路を読み直し、CIで固定版のSDKとCLIがproxyを通ることを確認する。
+版を上げるときは上の経路を読み直し、CIの `modal-sdk` jobで確認する。

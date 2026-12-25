@@ -60,7 +60,7 @@ _ROUTES = sys.modules["server"].PromptServer.instance.routes
 
 
 def _loopback_session(cfg, timeout=300):
-    """假云端是本机的明文 http,而通信子进程只接受 https + proxy(真实链路见 test_communication.py)。
+    """假云端是本机的明文 http,而通信子进程只接受 https + proxy(真实链路见 test_comm.py)。
     路由测试验的是路由逻辑,这里换回普通 aiohttp session;路由仍须先解析出 VPN profile,否则照样拒绝。"""
     import aiohttp
     comm.resolve(cfg)

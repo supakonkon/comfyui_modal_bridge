@@ -73,23 +73,26 @@ test("Integrated Generate keeps ComfyUI's native progress presentation", () => {
   assert.doesNotMatch(nodeSource, /modal_bridge\.integrated_progress/);
 });
 
+// innerHTML 里的 <input>(通信模式的单选用)
+function parseInputs(html) {
+  const text = (v) => v.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"').replaceAll("&amp;", "&");
+  return [...html.matchAll(/<input type="\w+" name="([^"]*)" value="([^"]*)"( checked)?/g)]
+    .map(([, name, value, checked]) => ({ name, value: text(value), checked: !!checked }));
+}
+
 // 假 DOM:够 newProgress / 部署面板用。querySelector 按选择器缓存同一个假元素。
 function domEl(tag = "div") {
   const el = {
     tag, style: {}, children: [], textContent: "", title: "", value: "", placeholder: "",
     disabled: false, dataset: {}, options: [], removed: false,
     _kids: {}, _all: {}, _html: "",
-    set innerHTML(v) { this._html = v; },
+    set innerHTML(v) { this._html = v; this._inputs = null; },   // 重写 innerHTML = 换了一批元素
     get innerHTML() { return this._html; },
     appendChild(c) { this.children.push(c); return c; },
     addEventListener() {},
     querySelector(sel) { return (this._kids[sel] ||= domEl("q:" + sel)); },
     querySelectorAll(sel) {
-      if (sel === "input" && this._parsed !== this._html) {      // 通信模式的单选:按 innerHTML 生成
-        this._parsed = this._html;
-        this._all.input = [...this._html.matchAll(/<input type="radio" name="[^"]*" value="([^"]*)"/g)].map((m) => ({ value: m[1] }));
-      }
-      return this._all[sel] || [];
+      return sel === "input" ? (this._inputs ||= parseInputs(this._html)) : this._all[sel] || [];
     },
     remove() { this.removed = true; },
     getBoundingClientRect() { return { top: 0, right: 0 }; },
@@ -1356,41 +1359,71 @@ test("F-P3-8 dep.fail 如实描述:不再说『云端保持原样』,提到 Secr
   assert(T.en.includes("Secret") && T.en.includes("private node"), T.en);
 });
 
-// issue #8:Setup 的通信模式
-async function openCommunicationMode(cfg, save) {
-  const saves = [];
-  const d = await openDialog({
-    "/modal_bridge/version": json(200, { reachable: true, match: true, local: "1", deployed: "1" }),
-    "/modal_bridge/config": (o) => {
-      if (o?.method !== "POST") return json(200, { modal_workspace: "ws", communication_profiles: ["vpn-a", "vpn-b"], ...cfg });
-      saves.push(JSON.parse(o.body));
-      return save();
-    },
-  });
-  vm.runInContext(between("async function httpError(", "function failLine("), d.sb);
-  const group = d.q("#mb-dep-comm");
-  return { ...d, group, saves, selected: () => group.querySelectorAll("input").filter((r) => r.checked).map((r) => r.value),
-           choose: async (value) => { group.onchange({ target: { value } }); await ticks(5); } };
-}
+// =============================================================================
+// 通信モード(issue #8):只有项目名和已登记 profile 的单选
+// =============================================================================
+const COMM_CFG = { modal_workspace: "ws", modal_token_id: "ak-1", has_token_secret: true,
+                   communication_profiles: ["vpn-a", "vpn-<b>"], communication_profile: "vpn-a" };
 
-test("Setup shows the registered communication modes and the saved one only, without explanation", async () => {
-  const d = await openCommunicationMode({ communication_profile: "vpn-a" });
-  assert.deepEqual(d.selected(), ["vpn-a"]);
+const commRadios = (d) => d.q("#mb-dep-comm").querySelectorAll("input");
+const checkedMode = (d) => commRadios(d).filter((r) => r.checked).map((r) => r.value).join();
+
+test("Setup lists only registered communication modes, above everything else, with one selected", async () => {
+  const d = await openDialog({ "/modal_bridge/config": json(200, COMM_CFG),
+                               "/modal_bridge/version": json(200, { reachable: false }) });
   const html = d.panel.innerHTML;
-  const item = html.slice(html.indexOf("dlg.comm.title"), html.indexOf("dlg.grp.conn")) + d.group.innerHTML;
-  assert.deepEqual(item.replace(/<[^>]*>/g, " ").split(/\s+/).filter(Boolean), ["dlg.comm.title", "vpn-a", "vpn-b"]);
-  assert.deepEqual((await openCommunicationMode({ communication_profile: "" })).selected(), [], "none is invented");
+  assert(html.indexOf('id="mb-dep-comm"') > 0);
+  assert(html.indexOf('id="mb-dep-comm"') < html.indexOf("dlg.grp.conn"), "must be at the top of the dialog");
+  const section = html.slice(html.indexOf("dlg.comm.title"), html.indexOf("dlg.grp.conn"));
+  assert(!/VPN|Direct|Cloud/i.test(section), "no explanatory text");
+  const radios = d.q("#mb-dep-comm").innerHTML;
+  assert.equal((radios.match(/type="radio" name="mb-dep-comm"/g) || []).length, 2);
+  assert.equal((radios.match(/ checked/g) || []).length, 1);
+  assert.match(radios, /value="vpn-a" checked/);
+  assert(!radios.includes("vpn-<b>") && radios.includes("vpn-&lt;b&gt;"));
+  assert(!/direct|inherit|default/i.test(radios));
 });
 
-test("choosing a communication mode saves only that field; a failed save is shown and the saved mode selected again", async () => {
-  let answer = json(200, {});
-  const d = await openCommunicationMode({ communication_profile: "vpn-a" }, () => answer);
-  await d.choose("vpn-b");
-  assert.deepEqual(d.selected(), ["vpn-b"]);
-  answer = json(400, { error: "refused" });
-  await d.choose("vpn-a");
-  assert.deepEqual(d.saves, [{ communication_profile: "vpn-b" }, { communication_profile: "vpn-a" }]);
-  assert.deepEqual(d.selected(), ["vpn-b"]);
-  assert(d.q("#mb-dep-status").textContent.includes("refused"));
-  assert.deepEqual(d.obs.streams, [], "nothing is deployed");
+test("no selection is invented when none is saved", async () => {
+  const d = await openDialog({ "/modal_bridge/config": json(200, { ...COMM_CFG, communication_profile: "" }),
+                               "/modal_bridge/version": json(200, { reachable: false }) });
+  assert(!d.q("#mb-dep-comm").innerHTML.includes("checked"));
+});
+
+test("choosing a mode saves only that field; a failed save restores the effective one; Test waits for it", async () => {
+  const posts = [], order = [];
+  let fail = false;
+  const d = await openDialog({
+    "/modal_bridge/config": async (o) => {
+      if (!o || o.method !== "POST") return json(200, COMM_CFG);
+      posts.push(JSON.parse(o.body));
+      await ticks(3);
+      order.push("saved");
+      return fail ? json(400, { error: "refused" }) : json(200, {});
+    },
+    "/modal_bridge/health": () => { order.push("health"); return json(200, { ok: false, error: "x" }); },
+    "/modal_bridge/version": json(200, { reachable: false }),
+  });
+  d.q("#mb-dep-comm").onchange({ target: { value: "vpn-<b>" } });
+  await d.q("#mb-dep-test").onclick();
+  assert.deepEqual(order, ["saved", "health"]);
+  assert.deepEqual(posts, [{ communication_profile: "vpn-<b>" }]);
+  assert.equal(d.obs.streams.length, 0, "changing the mode must not deploy");
+  fail = true;
+  d.q("#mb-dep-comm").onchange({ target: { value: "vpn-a" } });
+  await ticks(10);
+  assert.equal(checkedMode(d), "vpn-<b>", "back to what is really saved");
+  assert(d.q("#mb-dep-status").textContent.includes("set.save_failed"));
+});
+
+test("the heading is 通信モード in Japanese and Communication mode in English; other texts stay English in Japanese", () => {
+  const show = (setting, browser) => {
+    const sb = { app: { ui: { settings: { getSettingValue: () => setting } } }, navigator: { language: browser } };
+    vm.createContext(sb);
+    vm.runInContext(between("function _locale()", "const sleep =") + "\nthis.tt = t;", sb);
+    return [sb.tt("dlg.comm.title"), sb.tt("dlg.grp.conn")];
+  };
+  assert.deepEqual(show("ja", "en"), ["通信モード", "Connection"]);
+  assert.deepEqual(show(undefined, "ja-JP"), ["通信モード", "Connection"]);
+  assert.deepEqual(show("en", "ja-JP"), ["Communication mode", "Connection"]);
 });

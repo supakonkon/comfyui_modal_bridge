@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Dependency installation happens before this step. Tests get loopback only,
 # no external NIC, no inherited cloud credentials and no privileged execution.
+# A hung test is interrupted after 5 minutes (normal: well under 2), so pytest still prints its summary.
 set -euo pipefail
 tool="$(command -v "$1")"
 shift
@@ -17,5 +18,5 @@ sudo unshare --net -- bash -c '
     env -i HOME="$home" PATH="$(dirname "$1"):/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 COLUMNS=300 \
     MODAL_SERVER_URL=http://127.0.0.1:9 MODAL_CONFIG_PATH=/dev/null \
     MODAL_TOKEN_ID=ak-test-no-network MODAL_TOKEN_SECRET=as-test-no-network \
-    "$@"
+    timeout --signal=INT --kill-after=20 300 "$@"
 ' _ "$tool" "$@"

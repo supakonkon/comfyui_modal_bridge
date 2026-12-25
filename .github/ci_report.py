@@ -12,6 +12,7 @@ FAILURES = re.compile(
     r"|\s*✗ test_"                            # python tests/test_core.py
     r"|\s*not ok \d+ |\s+error: |✖ "          # node --test
     r"|>> Issue: |\s+Location: "              # bandit
+    r"|\s+File \"[^\"]*/tests/[^\"]+\", line \d+ in "      # faulthandler: where a hung test is waiting
     r"|=*\s*\d+ (?:passed|failed|errors?)\b"  # totals
 )
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")

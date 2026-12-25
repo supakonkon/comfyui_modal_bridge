@@ -24,6 +24,7 @@ jobs:
       - uses: actions/checkout@v4
       # 下面每一步都带 `if: !cancelled()`:前一项检查失败,后面的照样跑,一次看到全部问题。
       # 只要有一步失败,整个 job 仍然是失败(没有用 continue-on-error)。
+      # 卡住的测试:60 秒打出它停在哪一行(faulthandler),5 分钟中断(ci-offline.sh),不会挂到 job 上限。
       # ci-report.sh:失败时把测试名和错误摘要写成 check 注释,退出码原样保留。
       - name: Set up Python ${{ matrix.python-version }}
         id: python
@@ -65,7 +66,7 @@ jobs:
         run: pip install pytest aiohttp numpy zstandard lz4 "Pillow>=10.1.0"
       - name: Unit + route tests (pytest — 权威)
         if: ${{ !cancelled() && steps.python.outcome == 'success' }}
-        run: bash .github/ci-report.sh "pytest" bash .github/ci-offline.sh python -m pytest tests/ -q
+        run: bash .github/ci-report.sh "pytest" bash .github/ci-offline.sh python -m pytest tests/ -q -o faulthandler_timeout=60
 
       # 真实 aiohttp 路由测试的无 pytest 跑法(README 备选),单独再跑一次保证它没坏
       - name: Route tests (自跑路径)
@@ -108,7 +109,7 @@ jobs:
       - name: SDK and proxy extra are importable (otherwise the SDK tests would be skipped)
         run: python -c "import modal, python_socks, aiohttp_socks; print(modal.__version__)"
       - name: Communication contract with the pinned SDK
-        run: bash .github/ci-report.sh "Communication contract" bash .github/ci-offline.sh python -m pytest tests/test_comm.py -q -rs
+        run: bash .github/ci-report.sh "Communication contract" bash .github/ci-offline.sh python -m pytest tests/test_comm.py -q -rs -o faulthandler_timeout=60
 
   lint-js:
     # 前端是半个代码库(web/modal_bridge.js),但 Python 那条管不到它 —— 单独跑一次语法检查。

@@ -489,23 +489,16 @@ class _ConnectRefusingProxy(BaseHTTPRequestHandler):
         self.end_headers()
 
 
-@pytest.mark.parametrize("vendored", [True, False])
-def test_bridge_client_proxy_connect_failure_is_definite(monkeypatch, tmp_path, vendored):
-    """CONNECT 被拒 = 确定没提交。vendored:单独拷走的 bridge_client,真走一遍 urllib 的代理隧道;
-    否则真走通信子进程(issue #8),系统代理变量不参与。"""
+def test_bridge_client_proxy_connect_failure_is_definite(monkeypatch):
+    """真走一遍 urllib 的代理隧道:CONNECT 被拒 → http.client 抛 OSError("Tunnel connection failed …")。
+    只有单独拷走的 bridge_client(旁边没有 modal_comm)还走 urllib。"""
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _ConnectRefusingProxy)
     srv.seen = []
     threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
     try:
-        proxy = f"127.0.0.1:{srv.server_port}"
-        if vendored:
-            monkeypatch.setattr(bc, "_modal_comm", lambda: None)
-        else:
-            (tmp_path / "config.json").write_text(json.dumps({
-                "communication_profile": "vpn-a", "communication_profiles": {"vpn-a": proxy}}), encoding="utf-8")
-            monkeypatch.setenv("MODAL_BRIDGE_LOCAL_CONFIG", str(tmp_path / "config.json"))
+        monkeypatch.setattr(bc, "_modal_comm", lambda: None)
         for k in ("https_proxy", "HTTPS_PROXY"):
-            monkeypatch.setenv(k, f"http://{proxy}" if vendored else _refused_url().rsplit("/", 1)[0])
+            monkeypatch.setenv(k, f"http://127.0.0.1:{srv.server_port}")
         for k in ("no_proxy", "NO_PROXY"):
             monkeypatch.setenv(k, "127.0.0.1,localhost")
         c = bc.BridgeClient("https://ws--comfyui-bridge", "k", timeout=5)
@@ -514,8 +507,7 @@ def test_bridge_client_proxy_connect_failure_is_definite(monkeypatch, tmp_path, 
             c.submit(WF)
         assert not isinstance(ei.value, bc.SubmitUnknown), ei.value
         assert str(ei.value).startswith("/run:")
-        # 子进程先用 CONNECT 探测 proxy(目标是控制面,见 conftest 的假地址),探测被拒就不再往下发
-        assert srv.seen == (["ws--comfyui-bridge-run.modal.run:443"] if vendored else ["127.0.0.1:9"]) * 4
+        assert srv.seen == ["ws--comfyui-bridge-run.modal.run:443"] * 4
     finally:
         srv.shutdown()
         srv.server_close()

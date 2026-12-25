@@ -5,7 +5,7 @@ on:
   pull_request:
   workflow_dispatch:
 
-# A new push replaces the run that is still going on for the same branch.
+# 同一分支新推一次就取消上一次还在跑的(省 runner、结果更快)
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -13,15 +13,71 @@ concurrency:
 permissions:
   contents: read
 
-# bash with pipefail: the `sed` below only adds an annotation, the test result decides the step.
-defaults:
-  run:
-    shell: bash
-
 jobs:
-  python:
+  test:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      # 固定版本:ruff 0.16.0(2026-07-23)起默认规则集扩大(BLE/S/RUF/I/SIM… 一并启用),
+      # 不 pin 的话既有代码会在某次 ruff 发版后突然报 129 条、CI 无故转红。
+      # 升级此处版本 = 一次独立的告警清理任务,别顺手带过。
+      - name: Install ruff
+        run: pip install ruff==0.15.22
+
+      # 编译全部模块(含 tests 不 import 的 routes / modal_app / _comfy_ws 等):
+      # 只编译不执行,无需真实依赖(aiohttp/modal/...),按版本捕获语法错(如 3.9 的 PEP604 坑)。
+      - name: Compile all modules
+        run: python -m compileall -q .
+
+      # ⚠ 权威门禁是 pytest。2026-09-02 codex 抓到:此前 CI 只跑
+      # `python tests/test_core.py`,而那个自跑入口当时在 2957 行文件的第 1685 行 ——
+      # 执行到 sys.exit() 就停,后面 36 条测试**连定义都没跑到**,其中包括路径囚笼、
+      # admin 守卫、Registry 合规、sage 与 basicsr 补丁的全部测试。**CI 一直是绿的**:
+      # 漏跑和全过在报告里长得一模一样。现已把入口挪到文件末尾,并有
+      # test_selfrun_entrypoint_is_last_so_no_test_is_skipped 盯着不让它挪回去。
+      # ⚠ 这一步必须排在 `pip install pytest` **之前**:它验的就是"没装 pytest 时能不能跑",
+      # 放在后面等于在装了 pytest 的环境里跑,`import pytest` 这类硬依赖照样看不出来
+      # (2026-09-02 第一版就放在了后面)。
+      - name: Unit tests (无 pytest 的自跑路径)
+        run: bash .github/ci-offline.sh python tests/test_core.py
+
+      # ⚠ aiohttp 必须在 pytest 步**之前**装:pytest 会收集 tests/test_routes.py,而它顶层
+      #   `from aiohttp import web` —— 装晚了就是 collection error,整步红(review 抓到,
+      #   第一版就把它排在了后面;本地看不出来是因为容器里早就装了 aiohttp)。
+      #   aiohttp 本就是插件依赖(requirements.txt),不是为测试额外引入的。
+      - name: Install pytest + CPU tensor codecs
+        run: pip install pytest aiohttp numpy zstandard lz4 "Pillow>=10.1.0"
+      - name: Unit + route tests (pytest — 权威)
+        run: bash .github/ci-offline.sh python -m pytest tests/ -q -o faulthandler_timeout=60
+
+      # 真实 aiohttp 路由测试的无 pytest 跑法(README 备选),单独再跑一次保证它没坏
+      - name: Route tests (自跑路径)
+        run: bash .github/ci-offline.sh python tests/test_routes.py
+
+      - name: Lint (ruff)
+        run: ruff check .
+
+      # ComfyUI Registry 发布时的安全检查会拒绝 exec(S102)和行内多语句(E702)。
+      # 这里提前在 CI 卡住,避免回归后发布被拒(历史上踩过)。
+      - name: Registry security rules (no exec / no inline semicolons)
+        run: ruff check --select S102,E702 .
+
+      # 本地补充检查，不代表 Registry 审核通过：线上还有 YARA 和 policy review。
+      - name: Security lint (Bandit MEDIUM+)
+        run: pip install bandit && bandit -r . -x ./tests,./.github,./.venv -ll -q
+
+  # 通信测试要用锁定版的 modal SDK(requirements.txt);上面的 test 故意不装 modal,在那里它整个跳过。
+  # 在这里若被跳过,pytest 以「没有测试」退出(5),job 失败。
+  communication:
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
@@ -32,43 +88,21 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install pytest -r requirements.txt
-      # A test that hangs prints where it waits after 60 s; ci-offline.sh ends the run after 3 minutes.
-      - name: Tests
-        run: >-
-          bash .github/ci-offline.sh python -m pytest tests -q -o faulthandler_timeout=60
-          | sed -u -E 's/^(FAILED|ERROR) tests/::error::&/'
+      - name: Communication tests with the pinned SDK
+        run: bash .github/ci-offline.sh python -m pytest tests/test_communication.py -q -o faulthandler_timeout=60
 
-  javascript:
+  lint-js:
+    # 前端是半个代码库(web/modal_bridge.js),但 Python 那条管不到它 —— 单独跑一次语法检查。
     runs-on: ubuntu-latest
-    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-      - name: Tests
-        run: >-
-          bash .github/ci-offline.sh node --test --test-reporter=tap tests/test_web.cjs
-          | sed -u -E 's/^ *not ok /::error::&/'
-
-  static:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.10"        # the oldest supported version finds newer syntax
-      # ruff is pinned because new releases extend its default rules.
-      - run: pip install ruff==0.15.22 bandit
-      - name: Syntax
+      - name: Check JS syntax
         run: |
-          python -m compileall -q .
           node --check web/modal_bridge.js
           node --input-type=module --check < web/modal_style_batch.js
-      - name: ruff
-        if: ${{ !cancelled() }}
-        run: ruff check --output-format github .
-      - name: Bandit (medium and higher)
-        if: ${{ !cancelled() }}
-        run: bandit -r . -x ./tests,./.github -ll -q
+      - name: JS auth + recovery regression tests
+        run: bash .github/ci-offline.sh node --test tests/test_web_auth.cjs tests/test_web_recovery.cjs tests/test_fix_web.cjs tests/test_fix_r2_web.cjs
+

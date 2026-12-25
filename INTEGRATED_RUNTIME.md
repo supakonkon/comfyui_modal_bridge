@@ -26,13 +26,9 @@ Connect the second output, `settings` (STRING), from Modal Generate or Modal Rec
 
 ## CI and recovery
 
-Rules for changes:
+Tests come from the specification: decide the acceptance criteria first, write the matching test before the implementation and see it fail, then implement. Do not add a test for each defect or review finding afterwards. If a finding shows a gap in the specification, correct the specification first, then add one matching test or correct the existing one.
 
-- Write the specification (acceptance criteria) first. Write the matching test before the implementation, see it fail, then implement.
-- For a defect or review finding, first decide whether the specification has a gap. If it does, correct the specification and its test.
-- Do not add regression tests that do not correspond to the specification. The top of each file in `tests/` maps specification to behaviour; normally one behaviour has one test, driven from the outside (HTTP API, Queue request, real sockets, UI operation).
-
-The push/PR CI runs these tests, syntax checks and linters. Tests run in a network namespace with only loopback and a clean environment; dependency installation is a separate step. No Modal credentials, deploy, remote, spawn or GPU are used by CI. Actual cloud verification is a separate explicitly authorized activity and is not part of the automatic suite.
+The existing push/PR CI runs the new CPU regression tests along with the old suite. Execution tests run in a network namespace with only loopback and a clean environment; dependency installation is a separate step. No Modal credentials, deploy, remote, spawn or GPU are used by CI. Actual cloud verification is a separate explicitly authorized activity and is not part of the automatic suite.
 
 For an ambiguous or interrupted job, the NAS log contains the integrated job ID. Modal Recover Result can be connected directly to SaveImage/PreviewImage and given that ID. It reads an acknowledged local tensor without contacting Modal when available; otherwise it can observe status, fetch a completed tensor and acknowledge receipt through the existing CPU coordinator. It never reserves, stages or submits GPU work. This is an operational recovery path, not an automated paid test. Clean coordinator locks can be reclaimed only after positive terminal evidence for the exact owner call and a successful journal reload. A per-lock nonce claim serializes recovery. A dirty lock (including a failed/ambiguous Volume commit), legacy lock with no phase, missing/expired owner output, or an ambiguous recovery removal remains fail-closed. Never clear the Dict or delete the journal based on age. Such cases require operator reconciliation of writers/Volume and jobs before any unlock; a successful CI run is not live Modal validation.
 

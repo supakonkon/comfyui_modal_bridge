@@ -313,3 +313,28 @@ test("取消没赶上、任务其实失败了:显示失败原因,不弹「可能
   assert.equal(t.saved().length, 0, "任务已结束,恢复记录该清");
   assert.equal(t.observed.finishes.at(-1), "✗ Failed", t.observed.finishes);
 });
+
+test("issue #8: a job whose VPN is unavailable moves to the selected mode only with the user's consent", async () => {
+  for (const agree of [true, false]) {
+    const t = setup();
+    const recoveries = [];
+    let asked = 0, submits = 0, polls = 0;
+    const plain = t.sandbox.bridgeFetch;
+    t.sandbox.confirm = () => { asked++; return agree; };
+    t.sandbox.bridgeFetch = async (url, options) => {
+      if (url.endsWith("/submit")) submits++;
+      if (!url.includes("/poll?")) return plain(url, options);
+      const query = new URL(url, "http://localhost").searchParams;
+      if (query.get("recovery")) recoveries.push([query.get("job_id"), query.get("recovery_profile")]);
+      else if (++polls <= 3) {
+        return {ok: false, status: 502, json: async () => ({error: "proxy down", kind: "proxy", recovery_profile: "vpn-b"})};
+      }
+      return {ok: true, json: async () => ({status: "completed", images: []})};     // without consent: the VPN is back
+    };
+    await t.sandbox.runOnceOnModal({}, [], t.context(), null);
+    assert.equal(asked, 1);
+    assert.deepEqual(recoveries, agree ? [["job", "vpn-b"]] : []);
+    assert.equal(submits, 1);
+    assert.equal(t.observed.fetches, 1);
+  }
+});

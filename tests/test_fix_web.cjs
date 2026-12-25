@@ -84,7 +84,13 @@ function domEl(tag = "div") {
     appendChild(c) { this.children.push(c); return c; },
     addEventListener() {},
     querySelector(sel) { return (this._kids[sel] ||= domEl("q:" + sel)); },
-    querySelectorAll(sel) { return this._all[sel] || []; },
+    querySelectorAll(sel) {
+      if (sel === "input" && this._parsed !== this._html) {      // 通信模式的单选:按 innerHTML 生成
+        this._parsed = this._html;
+        this._all.input = [...this._html.matchAll(/<input type="radio" name="[^"]*" value="([^"]*)"/g)].map((m) => ({ value: m[1] }));
+      }
+      return this._all[sel] || [];
+    },
     remove() { this.removed = true; },
     getBoundingClientRect() { return { top: 0, right: 0 }; },
   };
@@ -1348,4 +1354,43 @@ test("F-P3-8 dep.fail 如实描述:不再说『云端保持原样』,提到 Secr
   assert(!T.zh.includes("云端保持原样") && !T.en.includes("the cloud is unchanged"), T.zh);
   assert(T.zh.includes("Secret") && T.zh.includes("私有节点"), T.zh);
   assert(T.en.includes("Secret") && T.en.includes("private node"), T.en);
+});
+
+// issue #8:Setup 的通信模式
+async function openCommunicationMode(cfg, save) {
+  const saves = [];
+  const d = await openDialog({
+    "/modal_bridge/version": json(200, { reachable: true, match: true, local: "1", deployed: "1" }),
+    "/modal_bridge/config": (o) => {
+      if (o?.method !== "POST") return json(200, { modal_workspace: "ws", communication_profiles: ["vpn-a", "vpn-b"], ...cfg });
+      saves.push(JSON.parse(o.body));
+      return save();
+    },
+  });
+  vm.runInContext(between("async function httpError(", "function failLine("), d.sb);
+  const group = d.q("#mb-dep-comm");
+  return { ...d, group, saves, selected: () => group.querySelectorAll("input").filter((r) => r.checked).map((r) => r.value),
+           choose: async (value) => { group.onchange({ target: { value } }); await ticks(5); } };
+}
+
+test("Setup shows the registered communication modes and the saved one only, without explanation", async () => {
+  const d = await openCommunicationMode({ communication_profile: "vpn-a" });
+  assert.deepEqual(d.selected(), ["vpn-a"]);
+  const html = d.panel.innerHTML;
+  const item = html.slice(html.indexOf("dlg.comm.title"), html.indexOf("dlg.grp.conn")) + d.group.innerHTML;
+  assert.deepEqual(item.replace(/<[^>]*>/g, " ").split(/\s+/).filter(Boolean), ["dlg.comm.title", "vpn-a", "vpn-b"]);
+  assert.deepEqual((await openCommunicationMode({ communication_profile: "" })).selected(), [], "none is invented");
+});
+
+test("choosing a communication mode saves only that field; a failed save is shown and the saved mode selected again", async () => {
+  let answer = json(200, {});
+  const d = await openCommunicationMode({ communication_profile: "vpn-a" }, () => answer);
+  await d.choose("vpn-b");
+  assert.deepEqual(d.selected(), ["vpn-b"]);
+  answer = json(400, { error: "refused" });
+  await d.choose("vpn-a");
+  assert.deepEqual(d.saves, [{ communication_profile: "vpn-b" }, { communication_profile: "vpn-a" }]);
+  assert.deepEqual(d.selected(), ["vpn-b"]);
+  assert(d.q("#mb-dep-status").textContent.includes("refused"));
+  assert.deepEqual(d.obs.streams, [], "nothing is deployed");
 });

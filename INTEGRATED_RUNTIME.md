@@ -106,7 +106,7 @@ and redeploy from Modal Setup if the worker runtime version changed.
 ## Video jobs (Issue #7)
 
 **Modal Video I2V** generates a video from one picture: LoadImage -> Modal Video I2V -> SaveVideo,
-with the standard Queue. Wan 2.2 I2V-A14B is included; MiniMax H3 is not. The Node:
+with the standard Queue. Wan 2.2 I2V-A14B and MiniMax H3 are included. The Node:
 
 - `video_model` lists every registered Adapter/Profile. ComfyUI's own DynamicCombo shows the fields
   of the selected one only and saves them as `video_model.<field>`. Fields, defaults and limits come
@@ -137,6 +137,13 @@ The parts:
 - `modal_app/video_wan22_i2v.py`: Wan 2.2 I2V-A14B. The profile `standard` has the values of the
   official ComfyUI workflow, at 832x480; `lightx2v-4steps` is that workflow's optional 4-step LoRA
   setting. Both run on H200 only and have not been run on a real GPU yet.
+- `modal_app/video_minimax_h3.py`: MiniMax H3, first frame to video with stereo sound (FL2VA). One
+  sampling pass, always 24 fps, `17k+5` frames, width and height in steps of 32. The profile
+  `standard` has the values of the official ComfyUI workflow (1344x768, 124 frames, 20 steps);
+  `turbo-8steps` is that workflow's optional Turbo LoRA. As in the official node, the picture is
+  stretched to width x height, so choose its aspect ratio. The files are those of
+  [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3); check the model's license
+  before commercial use. H200 only and not run on a real GPU yet.
 
 A fixed GPU tier that is not eligible is an error, never replaced. Auto uses the Adapter's own
 GPU order; the image rule (L4 / A10) does not apply to videos.

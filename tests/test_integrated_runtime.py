@@ -1487,6 +1487,138 @@ class WanAdapterTest(unittest.TestCase):
         np.testing.assert_array_equal(final, low.output)
 
 
+class MiniMaxH3AdapterTest(unittest.TestCase):
+    def test_first_frame_is_sampled_once_and_decoded_to_24fps_video_with_sound(self):
+        """The real Adapter, Registry and Context. Substituted: torch and ComfyUI's own functions."""
+        from video_adapters import REGISTRY
+        from video_contract import Refused
+        from video_runtime import Context
+        calls, conditioned, sampled, saved = [], [], [], []
+
+        def module(name, **content):
+            result = types.ModuleType(name)
+            result.__dict__.update(content)
+            return result
+
+        def node(**methods):
+            return lambda: types.SimpleNamespace(**methods)
+
+        def static(execute):
+            return types.SimpleNamespace(execute=lambda *args, **kwargs: types.SimpleNamespace(
+                result=execute(*args, **kwargs)))
+
+        class Latent:
+            """Stands for the NestedTensor of the video and the sound latent."""
+            def __init__(self, video, audio):
+                self.parts = [video, audio]
+
+            def unbind(self):
+                return self.parts
+
+            def to(self, device):
+                return self
+
+        start = Latent(np.zeros((1, 24, 7, 2, 4)), np.zeros((1, 32, 2, 37)))
+        final = Latent(np.full((1, 24, 7, 2, 4), 3.0), np.full((1, 32, 2, 37), 4.0))
+
+        def condition(clip, vae, prompt, width, height, frames, first_frame=None):
+            calls.append("conditioning")
+            conditioned.append((clip, vae, prompt, width, height, frames, first_frame))
+            return "conditioning", {"samples": start}
+
+        class Guider:
+            def __init__(self, model, conditioning):
+                self.inputs = model, conditioning
+
+            def sample(self, noise, latent, sampler, sigmas, callback, disable_pbar, seed):
+                calls.append("sampling")
+                sampled.append((*self.inputs, noise, latent, sampler, sigmas, seed))
+                for step in range(3):
+                    callback(step, None, None, 3)
+                return final
+
+        def decode_video(vae, latent):
+            calls.append("decode_video")
+            self.assertEqual(vae, "video_vae")
+            self.assertIs(latent["samples"], final)
+            return ("images",)
+
+        def decode_audio(latent):
+            calls.append("decode_audio")
+            self.assertIs(latent, final.parts[1])
+            return np.zeros((1, 8, 2))          # samples before channels, like ComfyUI's VAE
+
+        def save_to(components, path):
+            calls.append("video_file")
+            saved.append(components)
+            Path(path).write_bytes(b"video")
+
+        vaes = {"video_vae": "video_vae",
+                "audio_vae": types.SimpleNamespace(decode=decode_audio, audio_sample_rate=32000)}
+        nodes = types.SimpleNamespace(
+            UNETLoader=node(load_unet=lambda name, dtype: (name,)),
+            CLIPLoader=node(load_clip=lambda name, kind: (kind,)),
+            VAELoader=node(load_vae=lambda name: (vaes[name],)),
+            VAEDecode=node(decode=decode_video))
+        comfy = module(
+            "comfy",
+            model_management=module("comfy.model_management", intermediate_device=lambda: "cpu"),
+            sample=module("comfy.sample", prepare_noise=lambda latent, seed: ("noise", latent, seed)),
+            samplers=module("comfy.samplers", KSampler=types.SimpleNamespace(
+                SAMPLERS=["res_multistep"], SCHEDULERS=["simple"])),
+            utils=module("comfy.utils", PROGRESS_BAR_ENABLED=False))
+        modules = [
+            comfy, comfy.model_management, comfy.sample, comfy.samplers, comfy.utils,
+            module("torch", from_numpy=lambda array: array, movedim=np.moveaxis,
+                   std=lambda array, dim, keepdim: np.std(array, axis=tuple(dim), keepdims=keepdim),
+                   cuda=types.SimpleNamespace(synchronize=lambda: None)),
+            module("comfy_extras"),
+            module("comfy_extras.nodes_custom_sampler",
+                   BasicGuider=static(lambda model, conditioning: (Guider(model, conditioning),)),
+                   KSamplerSelect=static(lambda name: (name,)),
+                   BasicScheduler=static(lambda model, scheduler, steps, denoise: ((scheduler, steps, denoise),))),
+            module("comfy_extras.nodes_minimax_h3", MiniMaxH3ImageToVideo=static(condition)),
+            module("comfy_api"),
+            module("comfy_api.latest",
+                   InputImpl=types.SimpleNamespace(VideoFromComponents=lambda components: types.SimpleNamespace(
+                       save_to=lambda path, **options: save_to(components, path))),
+                   Types=types.SimpleNamespace(VideoComponents=types.SimpleNamespace,
+                                               VideoContainer=types.SimpleNamespace(MP4="mp4"),
+                                               VideoCodec=types.SimpleNamespace(H264="h264")))]
+        # None: importing one of the modules of Wan's nodes fails.
+        replaced = {**{m.__name__: m for m in modules},
+                    "comfy_extras.nodes_wan": None, "comfy_extras.nodes_model_advanced": None}
+
+        pixels = np.full((1, 16, 16, 3), 0.5, dtype=np.float32)
+        picture = encode(pixels, "BHWC", "raw")
+
+        def new_request(**settings):
+            return REGISTRY.new_request("c"*64, "i2v", "minimax-h3", "standard", settings,
+                                        {"start_image": picture[0]["asset"]})
+        self.assertEqual(new_request()["settings"]["frames"], 124)
+        for frames in (120, 125, 81):           # 81 is on Wan's grid
+            with self.subTest(frames=frames), self.assertRaises(Refused):
+                new_request(frames=frames)
+        job = REGISTRY.resolve(new_request(
+            prompt="text", seed=7, steps=3, width=64, height=32, frames=22, model="model",
+            video_vae="video_vae", audio_vae="audio_vae"))
+        with patch.dict(sys.modules, replaced), tempfile.TemporaryDirectory() as workdir:
+            context = Context(job, nodes, workdir, lambda asset_id: picture)
+            path = job.adapter.load().generate(job, context)
+            self.assertEqual(path.read_bytes(), b"video")
+
+        self.assertEqual(calls, ["conditioning", "sampling", "decode_video", "decode_audio", "video_file"])
+        [(*inputs, first_frame)] = conditioned
+        self.assertEqual(inputs, ["minimax", "video_vae", "text", 64, 32, 22])
+        np.testing.assert_array_equal(first_frame, pixels)
+        self.assertEqual(sampled, [("model", "conditioning", ("noise", start, 7), start,
+                                    "res_multistep", ("simple", 3, 1.0), 7)])
+        self.assertEqual(context.steps["callbacks"], 3)
+        [components] = saved
+        self.assertEqual((components.images, components.frame_rate), ("images", 24))
+        self.assertEqual((components.audio["waveform"].shape, components.audio["sample_rate"]), ((1, 2, 8), 32000))
+
+
 if __name__ == "__main__":
     unittest.main()
 

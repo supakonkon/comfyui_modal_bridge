@@ -1,15 +1,21 @@
 """CPU-only integration checks, no Modal calls or real model execution."""
 import ast
+import base64
+import contextlib
 import copy
+from dataclasses import dataclass
+import hashlib
 import json
 import asyncio
+import os
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import unittest
 import importlib
 import types
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 
@@ -1050,6 +1056,365 @@ class RecoveryTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "recovery never submits GPU work"):
             FakeClient.recover(self.jid)
         self.assertEqual(calls, ["status"])
+
+
+CLIP = bytes(range(256)) * 16      # stands for the generated file; not a playable video
+
+
+@dataclass(frozen=True)
+class LightSettings:
+    """Shaped like the planned models: two checkpoints, a 17k+5 frame grid."""
+    prompt: str = ""
+    seed: int = 0
+    frames: int = 5
+    high_noise: str = "high.safetensors"
+    low_noise: str = "low.safetensors"
+
+    def __post_init__(self):
+        if type(self.frames) is not int or self.frames % 17 != 5:
+            raise ValueError("frames must be 17k+5")
+
+
+class LightAdapter:
+    name, schema, tasks, settings = "light", 1, ("i2v",), LightSettings
+
+    def __init__(self):
+        self.jobs = []
+
+    def check(self, job):
+        pass
+
+    def models(self, job):
+        return [("diffusion_models", job.settings.high_noise), ("diffusion_models", job.settings.low_noise)]
+
+    def gpus(self, job):
+        return job.profile.gpus
+
+    def load(self):
+        return self
+
+    def generate(self, job, context):
+        self.jobs.append((job, context.picture("start_image")))
+        path = context.workdir / "clip.mp4"
+        path.write_bytes(CLIP)
+        return path
+
+
+class UnselectedAdapter(LightAdapter):
+    name = "unselected"
+
+    def load(self):
+        raise AssertionError("an Adapter that was not selected was initialized")
+
+
+class WorkerCrash(BaseException):
+    """Not an Exception: the coordinator treats those as inconclusive and would keep polling."""
+
+
+class VideoJobTest(unittest.TestCase):
+    """The real NAS client against the real integrated_service, joined by JSON.
+
+    Substituted: the Modal SDK and its Volume/Dict, ComfyUI/torch, the generated file
+    (arbitrary bytes) and its measurement (video_runtime.describe). Measuring and playing a real video
+    are checked on the real runtime."""
+    def setUp(self):
+        import zstandard  # noqa: F401 — C extensions must stay loaded when sys.modules is restored
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.actions, self.spawned, self.outputs = [], [], {}
+        self.lost, self.before, self.damage = set(), {}, False
+        self.current_call = None
+
+        modules = {name: types.ModuleType(name) for name in (
+            "comfy", "comfy.model_management", "torch", "folder_paths")}
+        modules["comfy"].__path__ = []
+        mm = modules["comfy.model_management"]
+        mm.throw_exception_if_processing_interrupted = lambda: None
+        mm.InterruptProcessingException = type("InterruptProcessingException", (Exception,), {})
+        torch = modules["torch"]
+        torch.inference_mode = contextlib.nullcontext
+        torch.from_numpy = lambda array: array
+        torch.cuda = types.SimpleNamespace(get_device_name=lambda: "NVIDIA H200")
+        modules["folder_paths"].add_model_folder_path = lambda *args, **kwargs: None
+        modules["modal"] = self._modal()
+        self._start(patch.dict(sys.modules, modules))
+        self._start(patch.dict(os.environ, {
+            "MODAL_BRIDGE_APP_NAME": "comfyui-bridge", "MODAL_BRIDGE_VOLUME": "models",
+            "MODAL_BRIDGE_COMFYUI_TAG": "v0.48.2", "MODAL_BRIDGE_CHEAP_GPU": "L4",
+            "MODAL_BRIDGE_DEFAULT_GPU": "A10G", "MODAL_BRIDGE_TOP_GPU": "H200",
+            "MODAL_BRIDGE_SCALEDOWN": "12", "MODAL_BRIDGE_TIMEOUT": "1200",
+            "MODAL_BRIDGE_DISABLE_DYNAMIC_VRAM": "0"}))
+        for name in ("integrated_service", "video_adapters", "video_registry", "video_runtime"):
+            sys.modules.pop(name, None)
+
+        self.service = importlib.import_module("integrated_service")
+        self.service.ROOT, self.service.MODELS = self.root / "transfer", self.root / "cloud"
+        self.service.transfer = self.service.models = Volume()
+        self.service.locks, self.service.progress_store = Dict(), Dict()
+        self.service._NODES = "nodes"
+        self._start(patch.object(importlib.import_module("video_runtime"), "describe", return_value={
+            "kind": "video", "container": "mp4", "byte_length": len(CLIP),
+            "sha256": hashlib.sha256(CLIP).hexdigest(), "width": 64, "height": 48, "fps": [24, 1],
+            "frame_count": 5, "audio": None}))
+        folder = self.root / "cloud/models/diffusion_models"
+        folder.mkdir(parents=True)
+        for name in ("high.safetensors", "low.safetensors"):
+            (folder / name).write_bytes(b"weights")
+
+        package = types.ModuleType("_video_nas_test")
+        package.__path__ = [str(Path(__file__).resolve().parents[1])]
+        sys.modules[package.__name__] = package
+        self.nas = importlib.import_module("_video_nas_test.integrated_client")
+        self.cfg = dict(modal_app_name="comfyui-bridge", modal_volume_name="models", comfyui_tag="v0.48.2",
+                        cheap_gpu="L4", default_gpu="A10G", top_gpu="H200", gpu_tier="top")
+        self._start(patch.object(self.nas.config, "_config_path", return_value=self.root / "nas/config.json"))
+        self._start(patch.object(self.nas.config, "load_config", side_effect=lambda: dict(self.cfg)))
+        self._start(patch.object(self.nas.modal_comm, "sdk", side_effect=self._sdk))
+        self._start(patch.object(self.nas.Client, "prepare_models"))     # uploads from ComfyUI's folders
+        self._start(patch.object(self.nas.time, "sleep", side_effect=[None] * 20))    # a stuck poll fails
+
+        self.adapter = LightAdapter()
+        profile = importlib.import_module("video_registry").Profile
+        for registry in (self.nas.REGISTRY, self.service.REGISTRY):
+            for adapter in (self.adapter, UnselectedAdapter()):
+                registry.register(adapter, [profile("tiny", "Tiny", {"prompt": "default"}, ("H200",))])
+
+    def _start(self, patcher):
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _modal(self):
+        modal = MagicMock()
+        modal.App.return_value.function.side_effect = lambda **options: lambda function: function
+        modal.current_function_call_id.side_effect = lambda: self.current_call
+        for name in ("FunctionTimeoutError", "TimeoutError", "InputCancellation"):
+            setattr(modal.exception, name, type(name, (Exception,), {}))
+
+        def spawn(name, request):
+            self.spawned.append((name, json.loads(json.dumps(request))))
+            return types.SimpleNamespace(object_id=f"fc-{len(self.spawned)}")
+
+        def worker(call_id):
+            if call_id not in self.outputs:
+                name, request = self.spawned[int(call_id[3:]) - 1]
+                self.current_call = call_id
+                try:
+                    self.outputs[call_id] = getattr(self.service, name)(request)
+                except Exception as exc:
+                    raise WorkerCrash(repr(exc)) from exc
+                finally:
+                    self.current_call = None
+            return self.outputs[call_id]
+        modal.Function.from_name.side_effect = lambda app, name: types.SimpleNamespace(
+            remote=lambda *args: getattr(self.service, name)(*args), spawn=lambda request: spawn(name, request))
+        modal.FunctionCall.from_id.side_effect = lambda call_id: types.SimpleNamespace(
+            get=lambda timeout: worker(call_id))
+        return modal
+
+    def _sdk(self, cfg):
+        def remote(action, payload):
+            self.actions.append((action, payload.get("job_id"), payload.get("digest")))
+            if action in self.before:
+                self.before[action]()
+            answer = json.dumps(self.service.integrated_control(action, json.loads(json.dumps(payload))))
+            if action in self.lost:
+                raise self.nas.modal_comm.CommError("lost", "response lost", sent=True)
+            return json.loads(answer)
+
+        def local(path):
+            return self.root / "transfer" / path.lstrip("/")
+
+        def read_into(path, target):
+            data = local(path).read_bytes()
+            target.write(data[:-1] + bytes([data[-1] ^ 1]) if self.damage else data)
+
+        @contextlib.contextmanager
+        def batch_upload():
+            def put_file(source, path):
+                local(path).parent.mkdir(parents=True, exist_ok=True)
+                local(path).write_bytes(source.read())
+            yield types.SimpleNamespace(put_file=put_file)
+        volume = types.SimpleNamespace(
+            batch_upload=batch_upload, read_file_into_fileobj=read_into,
+            read_file=lambda path: iter([local(path).read_bytes()]))
+        return types.SimpleNamespace(
+            Function=types.SimpleNamespace(from_name=lambda app, name: types.SimpleNamespace(remote=remote)),
+            Volume=types.SimpleNamespace(from_name=lambda name, create_if_missing: volume))
+
+    def names(self):
+        return [action for action, _, _ in self.actions]
+
+    def generate(self, jid="c"*64):
+        """What a Node does: pictures, request from the registry, Client.generate."""
+        class Tensor:
+            def detach(self):
+                return self
+            def cpu(self):
+                return self
+            def numpy(self):
+                return np.full((1, 16, 16, 3), 0.5, dtype=np.float32)
+        client = self.nas.Client()
+        assets, encoded, refresh = self.nas.encode_pictures({"start_image": Tensor()}, client.cache)
+        request = self.nas.REGISTRY.new_request(jid, "i2v", "light", "tiny", {"seed": 7}, assets)
+        return client.generate(request, encoded, refresh_ids=refresh)
+
+    def cloud_status(self, jid="c"*64):
+        state = json.loads((self.root / "transfer/_control/v1.json").read_bytes())
+        return state["jobs"][jid]["status"]
+
+    def test_registered_adapter_is_offered_and_receives_typed_settings(self):
+        offered = {c["adapter"]: c for c in self.nas.REGISTRY.candidates("i2v")}
+        self.assertEqual(set(offered), {"light", "unselected"})
+        self.assertEqual(offered["light"]["defaults"]["prompt"], "default")
+        self.generate()
+        [(job, picture)] = self.adapter.jobs
+        self.assertEqual(job.settings, LightSettings(prompt="default", seed=7))
+        self.assertEqual((job.task.name, job.profile.name), ("i2v", "tiny"))
+        self.assertEqual(picture.shape, (1, 16, 16, 3))
+        self.assertEqual([name for name, _ in self.spawned], ["integrated_gpu_top"])
+
+    def test_cloud_refuses_unsupported_requests_before_spawning(self):
+        valid = self.service.REGISTRY.new_request("c"*64, "i2v", "light", "tiny", {}, {"start_image": dict(
+            id="d"*64, dtype="float32", shape=[1, 16, 16, 3], layout="BHWC")})
+        valid["runtime_version"] = self.service.RUNTIME_ID
+        self.service.REGISTRY.admit(valid, self.service.RUNTIME_ID, self.service.TIERS)
+        cases = (("unregistered", {"profile": "other"}), ("schema", {"schema": 2}),
+                 ("runtime", {"runtime_version": "0"*64}),
+                 ("settings", {"settings": {**valid["settings"], "frames": 6}}),
+                 ("gpu", {"gpu_tier": "cheap"}))
+        for number, (code, change) in enumerate(cases):
+            with self.subTest(code):
+                bad = {**valid, **change, "job_id": f"{number:064x}"}
+                control = self.service.integrated_control
+                self.assertEqual(control("reserve", {"request": bad})["refused"], code)
+                # Even a job that is already prepared does not reach begin_spawn.
+                jid, dg = bad["job_id"], self.service.request_digest(bad)
+                coordinator = self.service._coord()
+                coordinator.reserve(bad)
+                with coordinator.transaction() as state:
+                    state["jobs"][jid]["status"] = "prepared"
+                    coordinator.save(state)
+                answer = control("submit", {"job_id": jid, "digest": dg, "request": bad})
+                self.assertEqual(answer["refused"], code)
+                self.assertEqual(self.cloud_status(jid), "prepared")
+        self.assertEqual(self.spawned, [])
+
+    def test_video_file_and_receipt_are_durable_before_ack(self):
+        jid, seen = "c"*64, []
+
+        def before_ack():
+            cache = self.nas.LocalCache(self.root / "nas/integrated")
+            seen.append((cache.lookup(jid)["status"], cache.result(jid, self.actions[-1][2])))
+        self.before["ack"] = before_ack
+        result = self.generate(jid)
+        [(status, saved)] = seen
+        self.assertEqual(status, "result_saved")
+        self.assertEqual(saved.path, result.path)
+        self.assertEqual(self.cloud_status(), "received")
+        self.assertEqual(result.path.read_bytes(),
+                         (self.root / "transfer/_integrated_outputs" / jid / "data").read_bytes())
+        receipt = saved.receipt
+        self.assertEqual([receipt["request"][k] for k in ("task", "adapter", "profile", "schema")],
+                         ["i2v", "light", "tiny", 1])
+        self.assertEqual(receipt["request"]["settings"]["seed"], 7)
+        self.assertEqual(receipt["execution"]["gpu"], "NVIDIA H200")
+        self.actions.clear()
+        self.nas.Client.recover(jid, output="VIDEO")
+        self.assertEqual(self.actions, [])
+
+    def test_damaged_video_is_neither_published_nor_acknowledged(self):
+        jid, self.damage = "c"*64, True
+        with self.assertRaisesRegex(ValueError, "Video checksum mismatch"):
+            self.generate(jid)
+        self.assertEqual(list((self.root / "nas/integrated/videos").iterdir()), [])
+        self.assertNotIn("ack", self.names())
+        self.assertEqual(self.cloud_status(), "completed")
+        self.actions.clear()
+        self.damage = False
+        self.assertTrue(self.nas.Client.recover(jid).path.is_file())
+        self.assertEqual(self.names(), ["health", "status", "ack"])
+        self.assertEqual(len(self.spawned), 1)
+
+    def test_lost_submit_response_never_starts_a_second_gpu_run(self):
+        class ProcessKilled(BaseException):
+            pass
+
+        def kill():
+            raise ProcessKilled()
+        self.lost, self.before["status"] = {"submit"}, kill
+        with self.assertRaises(ProcessKilled):
+            self.generate()
+        self.assertEqual(len(self.spawned), 1)
+        self.before.clear()
+        result = self.generate()                # the same Queue item processed again
+        self.assertTrue(result.path.is_file())
+        self.assertEqual(self.names().count("submit"), 1)
+        self.assertEqual(len(self.spawned), 1)
+        self.assertEqual(len(self.adapter.jobs), 1)
+        identities = {(jid, dg) for action, jid, dg in self.actions if action not in ("reserve", "gc")}
+        self.assertEqual(identities, {("c"*64, result.receipt["request_digest"])})
+
+    def test_image_jobs_stored_by_09ea092_are_recovered_byte_for_byte(self):
+        # Written by the code of 09ea092. Never regenerate these values with the current code.
+        jid = "a1"*32
+        stored = (
+            '{"assets":{},"gpu_tier":"cheap","init":{"enabled":false},"job_id":"' + jid + '",'
+            '"loras":[{"name":"detail.safetensors","strength_clip":0.0,"strength_model":0.8}],'
+            '"models":{"clip":"clip.safetensors","clip_device":"default","clip_type":"stable_diffusion",'
+            '"unet":"anime/base.safetensors","vae":"vae.safetensors","weight_dtype":"default"},'
+            '"negative":"","positive":"1girl, 桜","runtime_version":"' + "b2"*32 + '",'
+            '"sampling":{"batch_size":1,"cfg":4.0,"denoise":1.0,"height":512,"sampler":"euler",'
+            '"scheduler":"simple","seed":42,"steps":8,"width":512},'
+            '"snapref":{"adapter":"none","character_mode":"Character","character_strength":1.0,'
+            '"enabled":false,"fidelity":1.0,"source_hashes":{},"style_strength":1.0,"two_characters":false},'
+            '"version":1}').encode()
+        dg = "b8006241f9a400c80aad75474f4351696f977df4c7ae2dee646a224ee22c3574"
+        manifest = (
+            b'{"asset":{"dtype":"float32","id":"4efff253ec9e6760938d82ef51db5771844be6ffeb5dc1f4a93c39334fc60681",'
+            b'"layout":"BHWC","shape":[1,4,4,3]},"byte_length":188,"codec":"deflate",'
+            b'"sha256":"a17f40aa1951c1842fbb0f533a1ad7f7ce803959a397f931ecd20472cd7153f4"}')
+        blob = base64.b64decode(
+            "eF5jYGBgcPRZZ+Poo2druLPJFsi2Dbp/E8hmstvZJGEHFLc7JepiF3Q/0u7Winw7oBq7r3N7gXIz7GrTFwPl19mxGu4Eqjli"
+            "1/frHFDdTTuxI0+Aat/bzev9BVTPZD9Zm8P+61xe+3ABYXugmfbSX2Xta9OV7e/f1LAHmm+/eJ+xPauhpT3QOHugXfY6HZ72"
+            "fb/87D/khNgD7bXfEhhvL3Ykxb7CLMse6AZ7G+lS+3m9VfYMDA32ALelTB4=")
+        pixels = (np.arange(48, dtype=np.float32) / np.float32(47)).tobytes()
+        remote = b'{"app":"comfyui-bridge","volume":"models-transfer","workspace":""}'
+        result = {"job_id": jid, "request_digest": dg, "manifest": json.loads(manifest), "gpu": "NVIDIA L4"}
+        output = self.root / "transfer/_integrated_outputs" / jid
+        output.mkdir(parents=True)
+        (output / "data").write_bytes(blob)
+        (output / "result.json").write_text(json.dumps(result))
+        journal = self.root / "transfer/_control/v1.json"
+        journal.parent.mkdir(parents=True)
+        journal.write_text(json.dumps({"version": 1, "assets": {}, "jobs": {jid: {
+            "digest": dg, "status": "completed", "assets": [], "created_at": 1.0, "call_id": "fc-old",
+            "cancel_requested": False, "started_at": 2.0, "completed_at": 3.0, "result": result}}}))
+        database = self.root / "nas/integrated/cache.sqlite3"
+        database.parent.mkdir(parents=True)
+        for status, receipt, expected in (("received", (manifest, blob), []),
+                                          ("running", (None, None), ["health", "status", "ack"])):
+            with self.subTest(status):
+                database.unlink(missing_ok=True)
+                db = sqlite3.connect(database)
+                db.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY, digest TEXT NOT NULL, status TEXT NOT NULL, "
+                           "created REAL NOT NULL, updated REAL NOT NULL, request BLOB NOT NULL, history BLOB, "
+                           "result_manifest BLOB, result_data BLOB, history_done INTEGER NOT NULL DEFAULT 0, "
+                           "remote BLOB, result_meta BLOB)")
+                db.execute("INSERT INTO jobs VALUES (?,?,?,1,1,?,'[]',?,?,0,?,NULL)",
+                           (jid, dg, status, stored, *receipt, remote))
+                db.commit()
+                db.close()
+                self.actions.clear()
+                image = self.nas.Client.recover(jid, output="IMAGE")
+                self.assertEqual((image.shape, image.dtype), ((1, 4, 4, 3), np.float32))
+                self.assertEqual(image.tobytes(), pixels)
+                self.assertEqual(self.names(), expected)
+                settings = json.loads(self.nas.Client.result_settings(jid))
+                self.assertEqual((settings["request_digest"], settings["job_status"]), (dg, "received"))
+                self.assertEqual(settings["request"], json.loads(stored))
+        self.assertEqual(self.cloud_status(jid), "received")
+        self.assertEqual(self.spawned, [])
 
 
 if __name__ == "__main__":

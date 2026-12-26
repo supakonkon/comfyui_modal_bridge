@@ -437,7 +437,7 @@ class ModalRecover:
                 if pids:
                     browser.record_history(pids, "modal:" + jid)
         jid = job_id.strip()
-        result = Client.recover(jid, accepted=accepted)
+        result = Client.recover(jid, accepted=accepted, output="IMAGE")
         return (torch.from_numpy(result), Client.result_settings(jid))
 
 

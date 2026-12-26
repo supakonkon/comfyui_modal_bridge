@@ -17,11 +17,13 @@ import shutil
 import time
 import uuid
 try:
-    from .generation_contract import request_digest, HEX, JOB, canonical
+    from .generation_contract import HEX, JOB, canonical
     from .tensor_codec import decode
+    from .video_contract import request_digest
 except ImportError:
-    from generation_contract import request_digest, HEX, JOB, canonical
+    from generation_contract import HEX, JOB, canonical
     from tensor_codec import decode
+    from video_contract import request_digest
 
 TERMINAL = {"completed", "received", "failed", "cancelled"}
 LOCK = "integrated-v1:journal"

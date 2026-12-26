@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import time
 import zipfile
@@ -16,8 +17,10 @@ import zipfile
 import modal
 import re
 
-from generation_contract import SNAPREF_FILES, request_digest, required_models, digest, runtime_identity
+from generation_contract import SNAPREF_FILES, required_models, digest, runtime_identity
 from integrated_control import Coordinator, Busy
+from video_adapters import REGISTRY, SOURCES
+from video_contract import Refused, file_sha256, is_video, request_digest
 
 APP_NAME = os.environ.get("MODAL_BRIDGE_APP_NAME", "comfyui-bridge")
 MODEL_VOLUME = os.environ.get("MODAL_BRIDGE_VOLUME", "comfyui-bridge-models")
@@ -33,7 +36,6 @@ TIERS = {tier: os.environ.get("MODAL_BRIDGE_" + key, fallback)
 ROOT = Path("/transfer")
 MODELS = Path("/comfy-volume")
 HERE = Path(__file__).resolve().parent
-SOURCES = ("generation_contract", "tensor_codec", "integrated_control", "gpu_runtime", "integrated_service")
 CODE_ID = digest({name: hashlib.sha256((HERE / (name + ".py")).read_bytes()).hexdigest()
                   for name in SOURCES})
 RUNTIME_METADATA = {"app_name": APP_NAME, "code_id": CODE_ID, "tag": TAG,
@@ -126,17 +128,28 @@ def _snapref_source(expected):
     return result
 
 
-def _preflight(request):
-    dg = request_digest(request)
-    if request["runtime_version"] != RUNTIME_ID:
-        raise ValueError("Integrated runtime changed; redeploy or refresh configuration")
+def _require_models(required):
     models.reload()
     aliases = {"diffusion_models": ("diffusion_models", "unet"),
                "text_encoders": ("text_encoders", "clip")}
-    for kind, name in required_models(request):
+    for kind, name in required:
         paths = [MODELS / "models" / k / name for k in aliases.get(kind, (kind,))]
         if not any(p.is_file() for p in paths):
             raise FileNotFoundError("Missing model on Modal: " + kind + "/" + name)
+
+
+def _preflight(request):
+    dg = request_digest(request)
+    if is_video(request):
+        job = REGISTRY.admit(request, RUNTIME_ID, TIERS)
+        try:
+            _require_models(REGISTRY.required_models(job))
+        except FileNotFoundError as exc:
+            raise Refused("models", str(exc)) from None
+        return dg
+    if request["runtime_version"] != RUNTIME_ID:
+        raise ValueError("Integrated runtime changed; redeploy or refresh configuration")
+    _require_models(required_models(request))
     _snapref_source(request["snapref"]["source_hashes"])
     return dg
 
@@ -156,9 +169,8 @@ def _check_result(jid, dg, result):
     payload = folder / "data"
     if payload.stat().st_size != meta["manifest"]["byte_length"]:
         raise ValueError("Result size mismatch")
-    with payload.open("rb") as f:
-        if hashlib.file_digest(f, "sha256").hexdigest() != meta["manifest"]["sha256"]:
-            raise ValueError("Result checksum mismatch")
+    if file_sha256(payload) != meta["manifest"]["sha256"]:
+        raise ValueError("Result checksum mismatch")
     return meta
 
 
@@ -184,6 +196,12 @@ def integrated_control(action, payload=None):
     c = _coord()
     if action == "reserve":
         request = payload["request"]
+        if is_video(request):
+            # Before the NAS uploads anything. Checked again at submit, right before the spawn.
+            try:
+                REGISTRY.admit(request, RUNTIME_ID, TIERS)
+            except Refused as exc:
+                return exc.wire()
         if request["runtime_version"] != RUNTIME_ID:
             raise ValueError("Integrated runtime or setup settings changed; redeploy from Modal Setup")
         return _locked(c.reserve, request)
@@ -257,12 +275,15 @@ def integrated_control(action, payload=None):
         return job
     if action == "submit":
         request = payload["request"]
-        if request["job_id"] != jid or request_digest(request) != dg:
-            raise ValueError("Request identity mismatch")
-        job = _locked(c.status, jid, dg)
-        if not job or job["status"] != "prepared":
-            return job
-        _preflight(request)
+        try:
+            if request["job_id"] != jid or request_digest(request) != dg:
+                raise ValueError("Request identity mismatch")
+            job = _locked(c.status, jid, dg)
+            if not job or job["status"] != "prepared":
+                return job
+            _preflight(request)
+        except Refused as exc:
+            return exc.wire()
         if not _locked(c.begin_spawn, jid, dg):
             return _locked(c.status, jid, dg)
         try:
@@ -431,16 +452,88 @@ def _run(request):
     return {"completed": True, "job_id": jid}
 
 
+def _run_video(request):
+    """Same journal, cancellation and recovery as an image job; the artifact is a video file."""
+    global _NODES
+    entry_mono, entry_epoch = time.monotonic(), time.time()
+    jid, dg = request["job_id"], request_digest(request)
+    cid = modal.current_function_call_id()
+    identity = {"job_id": jid, "digest": dg, "call_id": cid}
+    if not _control("begin_compute", identity):
+        return {"duplicate_or_cancelled": True}
+    persistence_started = False
+    try:
+        from gpu_runtime import ProgressPublisher
+        from video_runtime import Context, describe
+        job = REGISTRY.admit(request, RUNTIME_ID, TIERS)
+        progress_key = _progress_key(jid, dg, cid)
+        publisher = ProgressPublisher(lambda update: progress_store.put.aio(progress_key, update))
+        transfer.reload()
+        models.reload()
+        cold_runtime = _NODES is None
+        if cold_runtime:
+            from gpu_runtime import bootstrap
+            _NODES = bootstrap(DISABLE_DYNAMIC, MODELS / "models")
+        import folder_paths
+        import torch
+        aliases = {"diffusion_models": ("diffusion_models", "unet"), "text_encoders": ("text_encoders", "clip")}
+        for kind, _ in REGISTRY.required_models(job):
+            for alias in aliases.get(kind, (kind,)):
+                folder_paths.add_model_folder_path(kind, str(MODELS / "models" / alias))
+
+        def read_asset(aid):
+            folder = ROOT / "_assets/v1" / aid[:2] / aid
+            return json.loads((folder / "manifest.json").read_bytes()), (folder / "data").read_bytes()
+
+        with tempfile.TemporaryDirectory(prefix="mb-video-") as workdir:
+            context = Context(job, _NODES, workdir, read_asset, publisher.publish)
+            setup_s = time.monotonic() - entry_mono
+            with torch.inference_mode():
+                output = job.adapter.load().generate(job, context)
+            manifest = describe(output)
+            result = dict(job_id=jid, request_digest=dg, manifest=manifest, timings_s=context.timings,
+                          setup_timings_s={"setup": setup_s}, cold_runtime=cold_runtime,
+                          gpu=torch.cuda.get_device_name(), comfyui_tag=TAG, worker_entered_at=entry_epoch,
+                          sampling_start_s=(None if context.sampling_started is None
+                                            else context.sampling_started - entry_mono),
+                          worker_progress=dict(context.steps, **publisher.stats()),
+                          worker_s=time.monotonic() - entry_mono)
+            encoded = json.dumps(result, separators=(",", ":"), allow_nan=False)
+            persistence_started = True
+            folder = _result_path(jid)
+            folder.mkdir(parents=True, exist_ok=True)
+            with open(output, "rb") as source, (folder / "data").open("xb") as target:
+                shutil.copyfileobj(source, target, 1024 * 1024)
+        with (folder / "result.json").open("x") as f:
+            f.write(encoded)
+        transfer.commit()
+    except BaseException:
+        # As in _run: a started persistence may still have been committed; status decides.
+        try:
+            if not persistence_started:
+                _control("finish", dict(identity, status="failed"))
+        except Exception:
+            pass
+        raise
+    print("[modal_bridge] integrated worker trace:", json.dumps(
+        {**result, "elapsed_s": time.monotonic() - entry_mono}, separators=(",", ":")), flush=True)
+    return {"completed": True, "job_id": jid}
+
+
+def _execute(request):
+    return _run_video(request) if is_video(request) else _run(request)
+
+
 @app.function(gpu=TIERS["cheap"], **GPU_KW)
 def integrated_gpu_cheap(request):
-    return _run(request)
+    return _execute(request)
 
 
 @app.function(gpu=TIERS["primary"], **GPU_KW)
 def integrated_gpu_primary(request):
-    return _run(request)
+    return _execute(request)
 
 
 @app.function(gpu=TIERS["top"], **GPU_KW)
 def integrated_gpu_top(request):
-    return _run(request)
+    return _execute(request)

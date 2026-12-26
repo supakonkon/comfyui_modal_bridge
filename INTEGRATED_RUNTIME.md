@@ -102,3 +102,28 @@ must be 0 or equal to Batch Size. An incompatible SnapRef factory or unknown
 CFG layout is an explicit error. Actual GPU memory and speed must be validated
 on the installed runtime. Install the corresponding Danbooru companion revision
 and redeploy from Modal Setup if the worker runtime version changed.
+
+## Video jobs (Issue #7, foundation only)
+
+No video model or Node is included yet. The shared part is in place:
+
+- `modal_app/video_contract.py`: request version 2 (common job fields, task / adapter /
+  profile / schema, and the Adapter's own typed settings). Image requests remain version 1,
+  with the same wire form and digest. `request_digest` is the common entry for both.
+- `modal_app/video_registry.py`: Task, Profile, the Adapter protocol, resolution and GPU
+  eligibility. The same check runs on the NAS, at `reserve`, at `submit` before
+  `begin_spawn`, and in the worker. A refusal carries one code (`request`, `runtime`,
+  `unregistered`, `schema`, `settings`, `inputs`, `gpu`, `models`) and starts no GPU.
+- `modal_app/video_adapters.py`: the bundled Adapters and the only list of runtime sources.
+  A module named in `ADAPTER_MODULES` is registered, bundled and fingerprinted together.
+- `modal_app/video_runtime.py`: what an Adapter's `generate()` receives, and the manifest
+  measured from the finished file (size, frame rate, frame count, sound).
+
+A fixed GPU tier that is not eligible is an error, never replaced. Auto uses the Adapter's own
+GPU order; the image rule (L4 / A10) does not apply to videos.
+
+The result stays a file. The NAS downloads it to a private `.part`, checks size and SHA-256,
+publishes it under `integrated/videos/` next to the local receipt database, and only then
+acknowledges it. A damaged download remains recoverable from the same job. Received videos are
+removed after 30 days like image tensors; the receipt stays. Modal Recover Result handles
+images only and refuses a video job before contacting Modal.

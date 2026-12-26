@@ -6,6 +6,7 @@ payloads are derived tensor representations; originals are never modified.
 """
 from __future__ import annotations
 import contextlib
+from dataclasses import dataclass
 import hashlib
 import json
 import math
@@ -13,11 +14,27 @@ import os
 from pathlib import Path
 import sqlite3
 import time
+import uuid
 
-from .modal_app.generation_contract import canonical, request_digest
+from .modal_app.generation_contract import HEX, canonical
 from .modal_app.tensor_codec import decode
+from .modal_app.video_contract import (file_sha256, is_video, is_video_manifest, request_digest,
+                                       validate_manifest)
+from .private_json import _fsync_dir
 
 TERMINAL = ("received", "failed", "cancelled")
+
+
+@dataclass(frozen=True)
+class VideoResult:
+    """A received video file and its receipt (LocalCache.settings as a dict)."""
+    path: Path
+    receipt: dict
+
+    def open(self):
+        """ComfyUI's standard VIDEO, read from the file when used."""
+        from comfy_api.latest import InputImpl
+        return InputImpl.VideoFromFile(str(self.path))
 
 
 class LocalCache:
@@ -143,11 +160,12 @@ class LocalCache:
     def lookup(self, jid):
         """Lookup a previously reserved identity; recovery never reserves new jobs."""
         with self.transaction() as db:
-            row = db.execute("SELECT digest,status,history,remote FROM jobs WHERE id=?", (jid,)).fetchone()
+            row = db.execute("SELECT digest,status,history,remote,request FROM jobs WHERE id=?", (jid,)).fetchone()
             if row is None:
                 raise ValueError("Unknown local job ID")
             return dict(digest=row[0], status=row[1], history=json.loads(row[2]),
-                        remote=json.loads(row[3]) if row[3] is not None else None)
+                        remote=json.loads(row[3]) if row[3] is not None else None,
+                        output="VIDEO" if is_video(json.loads(row[4])) else "IMAGE")
 
     def settings(self, jid):
         """Read the original resolved request without reading image data or using Modal."""
@@ -158,13 +176,15 @@ class LocalCache:
             raise ValueError("Unknown local job ID")
         dg, status, stored, history, result, result_meta = row
         request = json.loads(stored)
+        shape = json.loads(result).get("asset", {}).get("shape") if result else None
+        if shape is None and result_meta:
+            shape = json.loads(result_meta).get("result_shape")
         if request["job_id"] != jid or request_digest(request) != dg:
             raise ValueError("Local job request identity mismatch")
         return json.dumps({"job_id": jid, "request_digest": dg, "job_status": status,
                            "request": request,
                            "history_post_ids": json.loads(history),
-                           "result_shape": json.loads(result)["asset"]["shape"] if result else (
-                               json.loads(result_meta).get("result_shape") if result_meta else None),
+                           "result_shape": shape,
                            "execution": json.loads(result_meta) if result_meta else None},
                           ensure_ascii=False, indent=2)
 
@@ -203,6 +223,49 @@ class LocalCache:
                         canonical(metadata) if metadata is not None else None, jid))
         return result
 
+    def _video_path(self, jid, manifest):
+        if not HEX.fullmatch(jid):
+            raise ValueError("Invalid video job ID")
+        return self.root / "videos" / (jid + "." + validate_manifest(manifest)["container"])
+
+    def video_part(self, jid):
+        """A new private file name for one download attempt. The caller removes it."""
+        folder = self.root / "videos"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        return folder / (jid + "." + uuid.uuid4().hex + ".part")
+
+    def save_video(self, jid, dg, manifest, part, metadata):
+        """Verify a downloaded .part, publish it under its final name and record the receipt."""
+        path = self._video_path(jid, manifest)
+        if part.stat().st_size != manifest["byte_length"]:
+            raise ValueError("Video size mismatch")
+        if file_sha256(part) != manifest["sha256"]:
+            raise ValueError("Video checksum mismatch")
+        with open(part, "r+b") as f:
+            os.fsync(f.fileno())
+        with self.transaction() as db:
+            row = db.execute("SELECT digest,result_manifest FROM jobs WHERE id=?", (jid,)).fetchone()
+            if not row or row[0] != dg:
+                raise ValueError("Unknown local receipt")
+            if row[1] and json.loads(row[1]) != manifest:
+                raise ValueError("Conflicting local receipt")
+            # A file without a committed row is never used; the next attempt replaces it.
+            os.replace(part, path)
+            _fsync_dir(path.parent)
+            db.execute("UPDATE jobs SET result_manifest=?,status=?,updated=?,result_meta=? WHERE id=?",
+                       (canonical(manifest), "result_saved", time.time(), canonical(metadata), jid))
+        return VideoResult(path, json.loads(self.settings(jid)))
+
+    def _video(self, jid, manifest):
+        """None if the file is gone or damaged: it can be fetched again, never generated again."""
+        path = self._video_path(jid, manifest)
+        try:
+            if path.stat().st_size != manifest["byte_length"] or file_sha256(path) != manifest["sha256"]:
+                return None
+        except OSError:
+            return None
+        return VideoResult(path, json.loads(self.settings(jid)))
+
     def result(self, jid, dg):
         with self.transaction() as db:
             row = db.execute("SELECT digest,result_manifest,result_data FROM jobs WHERE id=?", (jid,)).fetchone()
@@ -212,7 +275,10 @@ class LocalCache:
                 raise ValueError("Existing local receipt has a different digest")
             if row[1] is None:
                 return None
-            return decode(json.loads(row[1]), row[2])
+            manifest = json.loads(row[1])
+            if not is_video_manifest(manifest):
+                return decode(manifest, row[2])
+        return self._video(jid, manifest)
 
     def gc(self, max_entries=200, half_life_days=14, recency_days=2, recency_weight=2):
         if type(max_entries) is not int or max_entries < 0:
@@ -233,6 +299,15 @@ class LocalCache:
             victims = [r[0] for r in sorted(candidates, key=score)[:max(0, count-max_entries)]]
             db.executemany("DELETE FROM assets WHERE id=?", ((x,) for x in victims))
             # Preserve identity, digest and pending history, but do not retain
-            # full generated tensors indefinitely after acknowledged receipt.
+            # full generated tensors or videos indefinitely after acknowledged receipt.
+            for jid, manifest in db.execute(
+                    "SELECT id,result_manifest FROM jobs WHERE status='received' AND history_done=1 "
+                    "AND updated<? AND result_manifest IS NOT NULL", (now-30*86400,)).fetchall():
+                manifest = json.loads(manifest)
+                if is_video_manifest(manifest):
+                    self._video_path(jid, manifest).unlink(missing_ok=True)
+            for part in (self.root / "videos").glob("*.part"):
+                if now - part.stat().st_mtime > 86400:      # left by a killed process
+                    part.unlink(missing_ok=True)
             db.execute("UPDATE jobs SET result_manifest=NULL,result_data=NULL WHERE status='received' AND history_done=1 AND updated<?", (now-30*86400,))
             return victims

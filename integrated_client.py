@@ -12,12 +12,13 @@ import uuid
 from . import config, local_nodes, modal_comm, modal_volume
 from .integrated_cache import LocalCache
 from .modal_comm import jobs as job_routes
-from .modal_app.generation_contract import digest, request_digest, required_models, SNAPREF_FILES, SOCKETS, STYLE_ASSET, runtime_identity
+from .modal_app.generation_contract import digest, required_models, SNAPREF_FILES, SOCKETS, STYLE_ASSET, runtime_identity
 from .modal_app.tensor_codec import identify, encode_raw
+from .modal_app.video_adapters import REGISTRY, SOURCES
+from .modal_app.video_contract import Refused, is_video, is_video_manifest, request_digest
 from .private_json import atomic_write_json
 
 HERE = Path(__file__).resolve().parent
-SOURCES = ("generation_contract", "tensor_codec", "integrated_control", "gpu_runtime", "integrated_service")
 _PREP_LOCK = threading.Lock()
 _TERMINAL = {"failed", "cancelled"}
 
@@ -183,12 +184,15 @@ class Client:
         data = dict(identity or {}, **kwargs)
         result = self.control.remote(action, data)
         if isinstance(result, dict) and result.get("error"):
+            if result.get("refused"):
+                raise Refused(result["refused"], result["error"])
             raise RuntimeError(result["error"])
         return result
 
     def prepare_models(self, request):
         from .routes import _local_model_resolver
-        required = [{"type": kind, "filename": name} for kind, name in required_models(request)]
+        names = REGISTRY.required_models(REGISTRY.resolve(request)) if is_video(request) else required_models(request)
+        required = [{"type": kind, "filename": name} for kind, name in names]
         with _PREP_LOCK:
             check = modal_volume.check_models(self.cfg, required, _local_model_resolver())
             if check["downloading"] or check["missing_no_source"]:
@@ -200,7 +204,7 @@ class Client:
                 check = modal_volume.check_models(self.cfg, required, _local_model_resolver())
                 if len(check["present"]) != len(required):
                     raise RuntimeError("Model sync did not complete")
-            if request["snapref"]["source_hashes"]:
+            if not is_video(request) and request["snapref"]["source_hashes"]:
                 local = local_nodes.expected_digests(["snapref"], HERE.parent)
                 remote = local_nodes.volume_digests(self.cfg, ["snapref"])
                 if local != remote:
@@ -256,12 +260,16 @@ class Client:
             raise RuntimeError("Previously received result expired; refusing to regenerate job " + jid)
         if meta["job_id"] != jid or meta["request_digest"] != dg:
             raise RuntimeError("Modal result identity mismatch")
-        blob = b"".join(self.volume.read_file("/_integrated_outputs/" + jid + "/data"))
         execution = {k: meta[k] for k in ("gpu", "comfyui_tag", "timings_s", "worker_entered_at",
                                           "sampling_start_s", "worker_s", "setup_timings_s",
                                           "cold_runtime", "snapref_cache_hit", "worker_progress") if k in meta}
-        execution["result_shape"] = meta["manifest"]["asset"]["shape"]
-        result = self.cache.save_result(jid, dg, meta["manifest"], blob, metadata=execution)
+        source = "/_integrated_outputs/" + jid + "/data"
+        if is_video_manifest(meta["manifest"]):
+            result = self._receive_video(jid, dg, meta["manifest"], source, execution)
+        else:
+            blob = b"".join(self.volume.read_file(source))
+            execution["result_shape"] = meta["manifest"]["asset"]["shape"]
+            result = self.cache.save_result(jid, dg, meta["manifest"], blob, metadata=execution)
         try:
             if self.call("ack", identity):
                 self.cache.status(jid, dg, "received")
@@ -269,19 +277,34 @@ class Client:
             print("[modal_bridge] result saved; ACK pending", flush=True)
         return result
 
+    def _receive_video(self, jid, dg, manifest, source, execution):
+        """Straight into a local .part file, never through memory; published only if it is intact."""
+        part = self.cache.video_part(jid)
+        try:
+            with open(part, "wb") as f:
+                self.volume.read_file_into_fileobj(source, f)
+            return self.cache.save_video(jid, dg, manifest, part, dict(execution, video=manifest))
+        finally:
+            part.unlink(missing_ok=True)
+
     @classmethod
     def result_settings(cls, jid):
         return LocalCache(config._config_path().parent / "integrated").settings(jid)
 
     @classmethod
-    def recover(cls, jid, accepted=None):
-        """Observe and receive an existing job. Never reserve, prepare or spawn."""
+    def recover(cls, jid, accepted=None, output=None):
+        """Observe and receive an existing job. Never reserve, prepare or spawn.
+
+        Returns the image array of a version 1 job, or the VideoResult of a video job.
+        output="IMAGE" or "VIDEO" refuses a job of the other type before anything is sent."""
         import re
         if not isinstance(jid, str) or not re.fullmatch(r"[0-9a-f]{64}", jid):
             raise ValueError("Enter the existing integrated job ID")
         cache = LocalCache(config._config_path().parent / "integrated")
         job = cache.lookup(jid)
         dg = job["digest"]
+        if output is not None and job["output"] != output:
+            raise ValueError(f"Job {jid} contains {job['output']}, not {output}")
         result = cache.result(jid, dg)
         if result is not None and job["status"] == "received":
             if not cache.history_done(jid, dg) and (accepted or not job["history"]):
@@ -324,8 +347,20 @@ class Client:
             cache.status(jid, job["digest"], remote["status"])
         return {"status": remote["status"]}
 
+    def _select_tier(self, request):
+        tiers = self.health.get("tiers", {})
+        if is_video(request):
+            selected, what = REGISTRY.select_tier(request, self.tier, tiers), request["adapter"] + "/" + request["profile"]
+        else:
+            size = request["sampling"]["batch_size"]
+            selected, what = select_gpu_tier(self.tier, tiers, size), f"batch {size}"
+        print(f"[modal_bridge] Integrated GPU routing: {self.tier} -> {selected} "
+              f"({tiers.get(selected, '?')}; {what})", flush=True)
+        return selected
+
     def generate(self, request, encoded, history=(), accepted=None, progress=None,
                  started_at=None, refresh_ids=None):
+        """Run or re-attach to one job: image array for version 1, VideoResult for a video request."""
         from comfy.model_management import throw_exception_if_processing_interrupted
         from comfy.model_management import InterruptProcessingException
         started_at = time.monotonic() if started_at is None else started_at
@@ -333,10 +368,7 @@ class Client:
                  "nas_asset_hits": len(encoded) - len(refresh_ids) if refresh_ids is not None else None,
                  "nas_asset_misses": len(refresh_ids) if refresh_ids is not None else None}
         request["runtime_version"] = self.health["runtime_id"]
-        selected_tier = select_gpu_tier(self.tier, self.health.get("tiers", {}), request["sampling"]["batch_size"])
-        request["gpu_tier"] = selected_tier
-        print(f"[modal_bridge] Integrated GPU routing: {self.tier} -> {selected_tier} "
-              f"({self.health.get('tiers', {}).get(selected_tier, '?')}; batch {request['sampling']['batch_size']})", flush=True)
+        selected_tier = request["gpu_tier"] = self._select_tier(request)
         dg, jid = request_digest(request), request["job_id"]
         identity = dict(job_id=jid, digest=dg)
         self.cache.reserve(request, encoded, history,
@@ -380,6 +412,10 @@ class Client:
                 self.cache.status(jid, dg, "submitting")
                 try:
                     self.call("submit", identity, request=request)
+                except Refused:
+                    # Answered before begin_spawn: release the preparation instead of observing it.
+                    owned_preparation = True
+                    raise
                 except Exception as exc:
                     if isinstance(exc, modal_comm.CommError) and not exc.sent:
                         # Refused before leaving the NAS: nothing to observe, and no GPU was started.
@@ -473,7 +509,8 @@ class Client:
                                  last_remote_progress=last_progress,
                                  last_sampling_progress=last_sampling_progress,
                                  worker_progress=meta.get("worker_progress"),
-                                 images=int(result.shape[0]))
+                                 **({"frames": meta["manifest"]["frame_count"]} if is_video(request)
+                                    else {"images": int(result.shape[0])}))
                     print("[modal_bridge] integrated job trace:",
                           json.dumps(trace, separators=(",", ":")), flush=True)
                     self._gc()
@@ -503,12 +540,21 @@ class Client:
 
 
 def encode_inputs(values, cache):
+    sockets = (*SOCKETS, *sorted(k for k in values if STYLE_ASSET.fullmatch(k)))
+    return _encode([(k, values.get(k), "BHW" if k == "init_mask" else "BHWC") for k in sockets], cache)
+
+
+def encode_pictures(values, cache):
+    """The same lossless asset cache for a Task's own picture sockets."""
+    return _encode([(k, v, "BHWC") for k, v in values.items()], cache)
+
+
+def _encode(items, cache):
     descriptors, encoded, refresh_ids = {}, {}, set()
-    for socket in (*SOCKETS, *sorted(k for k in values if STYLE_ASSET.fullmatch(k))):
-        value = values.get(socket)
+    for socket, value, layout in items:
         if value is None:
             continue
-        asset, raw = identify(value.detach().cpu().numpy(), "BHW" if socket == "init_mask" else "BHWC")
+        asset, raw = identify(value.detach().cpu().numpy(), layout)
         aid = asset["id"]
         descriptors[socket] = asset
         if aid in encoded:

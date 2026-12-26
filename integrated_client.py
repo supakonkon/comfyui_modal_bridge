@@ -9,10 +9,12 @@ import threading
 import time
 import uuid
 
-from . import config, local_nodes, modal_volume
+from . import config, local_nodes, modal_comm, modal_volume
 from .integrated_cache import LocalCache
+from .modal_comm import jobs as job_routes
 from .modal_app.generation_contract import digest, request_digest, required_models, SNAPREF_FILES, SOCKETS, STYLE_ASSET, runtime_identity
 from .modal_app.tensor_codec import identify, encode_raw
+from .private_json import atomic_write_json
 
 HERE = Path(__file__).resolve().parent
 SOURCES = ("generation_contract", "tensor_codec", "integrated_control", "gpu_runtime", "integrated_service")
@@ -61,8 +63,7 @@ def check_style_batch_snapref(path=None):
 def read_runtime_health(cfg, modal_sdk=None):
     """Authenticated CPU-only runtime check; never spawn or deploy a worker."""
     if modal_sdk is None:
-        import modal as modal_sdk
-    modal_volume.apply_token(cfg)
+        modal_sdk = modal_comm.sdk(cfg)
     control = modal_sdk.Function.from_name(cfg["modal_app_name"], "integrated_control")
     health = control.remote("health", {})
     if not isinstance(health, dict):
@@ -146,29 +147,37 @@ def select_gpu_tier(tier, deployed_tiers, batch_size):
 
 class Client:
     def __init__(self, cfg=None, recovery=False):
-        import modal
-        self.modal = modal
         self.cfg = cfg if cfg is not None else config.load_config()
         app = self.cfg["modal_app_name"]
         if recovery:
-            self.control, self.health = read_runtime_health(self.cfg, modal)
+            _, self.health = read_runtime_health(self.cfg)
             verify_runtime_health(self.cfg, self.health, recovery=True)
         else:
             # Reserve validates this exact fingerprint against the deployed
             # runtime BEFORE staging or spawning. No separate health RPC per job.
             self.health = expected_runtime(self.cfg)
-            modal_volume.apply_token(self.cfg)
-            self.control = modal.Function.from_name(app, "integrated_control")
         tier = self.cfg.get("gpu_tier")
         if not recovery and tier not in ("auto", "cheap", "primary", "top"):
             raise RuntimeError("Select Auto, Cheap, Primary or Top in Modal Setup")
         if not recovery and self.cfg.get("use_sage_attention"):
             raise RuntimeError("Pure runtime does not install SageAttention; disable that setting")
         self.tier = tier
-        self.volume = modal.Volume.from_name(self.health["transfer_volume"], create_if_missing=False)
+        self._connect(self.cfg)
         self.cache = LocalCache(config._config_path().parent / "integrated")
         self.remote_identity = {"app": app, "workspace": self.cfg.get("modal_workspace", ""),
                                 "volume": self.health["transfer_volume"]}
+
+    def _connect(self, cfg):
+        """Everything this client sends from now on uses the VPN profile in this config snapshot."""
+        self.cfg, modal = cfg, modal_comm.sdk(cfg)
+        self.control = modal.Function.from_name(cfg["modal_app_name"], "integrated_control")
+        self.volume = modal.Volume.from_name(self.health["transfer_volume"], create_if_missing=False)
+
+    def _use_job_route(self, jid):
+        """The job's first route, recorded now if it has none. Local only: never part of the request or its digest."""
+        cfg = job_routes.start(config._config_path().parent / job_routes.DIR_NAME, jid, self.cfg, atomic_write_json)
+        if cfg is not self.cfg:
+            self._connect(cfg)
 
     def call(self, action, identity=None, **kwargs):
         data = dict(identity or {}, **kwargs)
@@ -300,6 +309,21 @@ class Client:
             return client._receive(jid, dg, remote)
         raise RuntimeError("Existing job " + jid + " is " + state + "; recovery never submits GPU work")
 
+    @classmethod
+    def cancel(cls, jid, cfg=None):
+        """Cancel an existing job on cfg's route (chosen by routes._cancel). Never submits."""
+        cache = LocalCache(config._config_path().parent / "integrated")
+        job = cache.lookup(jid)
+        client = cls(cfg, recovery=True)
+        if client.remote_identity != job["remote"]:
+            raise RuntimeError("Cancellation requires the original Modal app and Transfer Volume")
+        remote = client.call("cancel", dict(job_id=jid, digest=job["digest"]))
+        if not remote:
+            return {"status": "not_found"}
+        if remote["status"] in _TERMINAL:
+            cache.status(jid, job["digest"], remote["status"])
+        return {"status": remote["status"]}
+
     def generate(self, request, encoded, history=(), accepted=None, progress=None,
                  started_at=None, refresh_ids=None):
         from comfy.model_management import throw_exception_if_processing_interrupted
@@ -326,11 +350,13 @@ class Client:
                 self.cache.mark_history_done(jid, dg)
             # A previous ACK may have been lost; never regenerate an already received result.
             try:
+                self._use_job_route(jid)
                 if self.call("ack", identity):
                     self.cache.status(jid, dg, "received")
             except Exception:
                 pass
             return result
+        self._use_job_route(jid)    # before anything is sent for this job
         def report(stage, detail=None):
             throw_exception_if_processing_interrupted()
             if progress:
@@ -354,7 +380,11 @@ class Client:
                 self.cache.status(jid, dg, "submitting")
                 try:
                     self.call("submit", identity, request=request)
-                except Exception:
+                except Exception as exc:
+                    if isinstance(exc, modal_comm.CommError) and not exc.sent:
+                        # Refused before leaving the NAS: nothing to observe, and no GPU was started.
+                        self.cache.status(jid, dg, "prepared")
+                        raise
                     # The request may have crossed the network. Observe only; no new ID/spawn.
                     self.cache.status(jid, dg, "unknown")
             timeout = max(180, int(self.cfg.get("worker_timeout_sec", 1200)) + 360)
@@ -367,18 +397,21 @@ class Client:
             progress_updates = 0
             status_polls = status_errors = 0
             last_sampling_progress = None
+            last_error = None
             while deadline is None or time.monotonic() < deadline:
                 throw_exception_if_processing_interrupted()
                 status_polls += 1
                 try:
                     job = self.call("status", identity)
-                except Exception:
+                except Exception as exc:
                     status_errors += 1
+                    last_error = exc
                     if time.monotonic() - last_contact >= timeout:
                         break
                     time.sleep(1.5)
                     continue
                 last_contact = time.monotonic()
+                last_error = None
                 if not job:
                     time.sleep(1.5)
                     continue
@@ -447,7 +480,8 @@ class Client:
                     return result
                 time.sleep(max(0.5, float(self.cfg.get("poll_interval_sec", 1.5))))
             self.cache.status(jid, dg, "unknown")
-            raise RuntimeError("Modal job outcome unresolved; retained job ID " + jid)
+            why = f" ([{last_error.kind}] {last_error})" if isinstance(last_error, modal_comm.CommError) else ""
+            raise RuntimeError("Modal job outcome unresolved; retained job ID " + jid + why)
         except InterruptProcessingException:
             try:
                 job = self.call("cancel", identity)

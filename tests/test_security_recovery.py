@@ -247,6 +247,24 @@ def test_partial_download_retry_and_lost_response(monkeypatch, tmp_path):
     asyncio.run(run())
 
 
+_WAIT_S = 10     # 等不到就让测试失败,而不是挂到 CI 的总时限
+
+
+def _second_waiter(monkeypatch, job_id):
+    """返回一个事件:第二个请求也开始等 job_id 的**同一个**后台任务时置位。
+    请求在合流之前要先在线程里读路由记录(_job_cfg),睡固定时间或让出一次事件循环都保证不了已经合流。"""
+    joined, waiters, shield = asyncio.Event(), [], asyncio.shield
+
+    def counted(task):
+        if task is rt._FETCH_TASKS.get(job_id, (None, None))[1]:
+            waiters.append(task)
+            if len(waiters) == 2 and waiters[0] is waiters[1]:
+                joined.set()
+        return shield(task)
+    monkeypatch.setattr(rt.asyncio, "shield", counted)
+    return joined
+
+
 def test_duplicate_fetch_uses_one_background_task(monkeypatch):
     harness._set_cfg()
 
@@ -261,23 +279,25 @@ def test_duplicate_fetch_uses_one_background_task(monkeypatch):
             return [{"filename": "a.png"}]
 
         monkeypatch.setattr(rt, "_write_results", write)
+        joined = _second_waiter(monkeypatch, "coalesced")
 
         async def request():
-            response = await c.post("/modal_bridge/fetch_result", json={"job_id": "coalesced", "modal_state": {}})
+            response = await c.post("/modal_bridge/fetch_result", json={
+                "job_id": "coalesced", "modal_state": {"completed_at": 1}})
             return await response.json()
 
         first = asyncio.create_task(request())
-        await started.wait()
+        await asyncio.wait_for(started.wait(), _WAIT_S)
         second = asyncio.create_task(request())
         try:
-            await asyncio.sleep(0.03)
+            await asyncio.wait_for(joined.wait(), _WAIT_S)
             assert len(calls) == 1
             conflict = await c.post("/modal_bridge/fetch_result", json={
                 "job_id": "coalesced", "modal_state": {"completed_at": 2}})
             assert conflict.status == 409
             monkeypatch.setattr(rt, "_FETCH_PROGRESS_MAX", 1)
             overflow = await c.post("/modal_bridge/fetch_result", json={
-                "job_id": "another", "modal_state": {}})
+                "job_id": "another", "modal_state": {"completed_at": 1}})
             assert overflow.status == 429
         finally:
             gate.set()
@@ -298,7 +318,7 @@ def test_cancelled_http_handler_preserves_download(monkeypatch, failure):
 
     class Request:
         async def json(self):
-            return {"job_id": "disconnect", "modal_state": {}}
+            return {"job_id": "disconnect", "modal_state": {"completed_at": 1}}
 
     async def run():
         gate, started = asyncio.Event(), asyncio.Event()
@@ -314,8 +334,9 @@ def test_cancelled_http_handler_preserves_download(monkeypatch, failure):
             return [{"filename": "a.png"}]
 
         monkeypatch.setattr(rt, "_write_results", write)
+        joined = _second_waiter(monkeypatch, "disconnect")
         first = asyncio.create_task(handler(Request()))
-        await started.wait()
+        await asyncio.wait_for(started.wait(), _WAIT_S)
         background = rt._FETCH_TASKS["disconnect"][1]
         first.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -323,7 +344,7 @@ def test_cancelled_http_handler_preserves_download(monkeypatch, failure):
         assert not background.done()
         assert "disconnect" in rt._FETCH_PROGRESS
         second = asyncio.create_task(handler(Request()))
-        await asyncio.sleep(0)
+        await asyncio.wait_for(joined.wait(), _WAIT_S)
         gate.set()
         response = await second
         assert response.status == (502 if failure else 200)

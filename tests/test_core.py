@@ -24,6 +24,19 @@ import contract  # noqa: E402
 import categories  # noqa: E402
 import config  # noqa: E402
 import workflow_check  # noqa: E402
+import _cloud_stubs  # noqa: E402
+
+_cloud_stubs.install()
+
+
+def _selfrun_needs(module):
+    """标记:这条测试离不开 module。自跑路径(CI 里排在装依赖之前)没装它就如实报「跳过」;
+    pytest 不看这个标记 —— 那一步装了依赖,必须真跑,缺了照样失败。
+    只标真正需要的那几条:其余测试在没装 aiohttp 时也要能过(CLI 的环境不一定有它)。"""
+    def mark(fn):
+        fn.selfrun_needs = module
+        return fn
+    return mark
 
 
 def code_only(text: str) -> str:
@@ -2515,33 +2528,39 @@ def _redirect_pair():
     return _serve(Origin), sink, got
 
 
-def test_health_readers_never_follow_a_redirect_with_the_key(monkeypatch):
-    """同步版以前用裸 urlopen,跨域 302 把 X-Bridge-Key 原样带过去、响应照收(2026-09-26 review 实测);
-    异步版(aiohttp)跨域跳转只剥 Authorization,自定义头照带。"""
+def _assert_health_reader_refuses_redirect(monkeypatch, read):
+    import health_client as hc
+    origin, sink, got = _redirect_pair()
+    try:
+        monkeypatch.setattr(hc, "url", lambda cfg: f"http://127.0.0.1:{origin.server_port}/health")
+        try:
+            read({"modal_endpoint_base": "fixture", "bridge_api_key": "FAKE-KEY"})
+            assert False, "跟着重定向拿到了另一个站点的响应"
+        except (hc.HealthUnavailable, RuntimeError):
+            pass
+        assert got == [], f"把 key 带去了别的站点: {got}"
+    finally:
+        origin.shutdown()
+        sink.shutdown()
+
+
+@_selfrun_needs("aiohttp")
+def test_async_health_reader_never_follows_a_redirect_with_the_key(monkeypatch):
+    """异步版(aiohttp)跨域跳转只剥 Authorization,自定义头照带。"""
     import asyncio
     import aiohttp
-    import health_client as hc
     import modal_client as mc
-    for sync in (True, False):
-        origin, sink, got = _redirect_pair()
-        try:
-            monkeypatch.setattr(hc, "url", lambda cfg: f"http://127.0.0.1:{origin.server_port}/health")
-            cfg = {"modal_endpoint_base": "fixture", "bridge_api_key": "FAKE-KEY"}
-            try:
-                if sync:
-                    hc.fetch(cfg, timeout=5)
-                else:
-                    async def go():
-                        async with aiohttp.ClientSession() as s:
-                            return await mc.health(s, cfg)
-                    asyncio.run(go())
-                assert False, "跟着重定向拿到了另一个站点的响应"
-            except (hc.HealthUnavailable, RuntimeError):
-                pass
-            assert got == [], f"{'同步' if sync else '异步'}版把 key 带去了别的站点: {got}"
-        finally:
-            origin.shutdown()
-            sink.shutdown()
+
+    async def go(cfg):
+        async with aiohttp.ClientSession() as s:
+            return await mc.health(s, cfg)
+    _assert_health_reader_refuses_redirect(monkeypatch, lambda cfg: asyncio.run(go(cfg)))
+
+
+def test_health_readers_never_follow_a_redirect_with_the_key(monkeypatch):
+    """同步版以前用裸 urlopen,跨域 302 把 X-Bridge-Key 原样带过去、响应照收(2026-09-26 review 实测)。"""
+    import health_client as hc
+    _assert_health_reader_refuses_redirect(monkeypatch, lambda cfg: hc.fetch(cfg, timeout=5))
     try:
         hc.interpret(307, "")
         assert False
@@ -2962,22 +2981,8 @@ def test_local_model_folder_types_includes_standard():
 # _comfy_ws — 产物「发现」(discover_outputs / classify_asset_type,纯函数)
 # ============================================================================
 def _comfy_ws():
-    """CI 无 requests/websocket 依赖 → 注入空模块桩后 import(只测纯函数,不碰网络)。"""
+    """只测纯函数,不碰网络(缺的 requests / websocket 在文件开头补过替身)。"""
     sys.path.insert(0, str(ROOT / "modal_app"))
-    import importlib
-    for name in ("requests", "websocket"):
-        if name in sys.modules:
-            continue
-        try:
-            importlib.import_module(name)
-        except ImportError:
-            stub = types.ModuleType(name)
-            if name == "requests":
-                def unmocked(*args, **kwargs):
-                    raise AssertionError("Unmocked requests call")
-                stub.post = unmocked
-                stub.HTTPError = type("HTTPError", (Exception,), {})
-            sys.modules[name] = stub
     import _comfy_ws
     return _comfy_ws
 
@@ -5115,6 +5120,7 @@ def test_partial_output_loss_is_a_failure():
 
 
 if __name__ == "__main__":
+    import importlib.util
     import inspect
     import tempfile
 
@@ -5159,8 +5165,13 @@ if __name__ == "__main__":
             self._undo.clear()
 
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
-    passed = failed = 0
+    passed = failed = skipped = 0
     for fn in fns:
+        need = getattr(fn, "selfrun_needs", None)
+        if need and importlib.util.find_spec(need) is None:
+            print(f"  - {fn.__name__}  — 跳过:没装 {need}")
+            skipped += 1
+            continue
         mp = _MonkeyPatch()
         try:
             # 极简 fixture:按签名注入 tmp_path / monkeypatch(与 pytest 语义对齐)
@@ -5192,5 +5203,5 @@ if __name__ == "__main__":
             failed += 1
         finally:
             mp.undo()
-    print(f"\n{passed} passed, {failed} failed")
+    print(f"\n{passed} passed, {failed} failed, {skipped} skipped")
     sys.exit(1 if failed else 0)

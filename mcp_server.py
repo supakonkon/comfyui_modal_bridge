@@ -156,7 +156,7 @@ def _submit_local(prompt: dict) -> dict:
       · 确定没提交:连接被拒 = ComfyUI 没开、DNS、TLS(判据同 bridge_client.never_sent),或不带头的 4xx
         (408 / 429 除外;代理 / 网关的拒绝,或没重启的旧插件、没加载插件的 ComfyUI)—— 普通错误,处理后重交即可;
       · 成功码但不带头:job_id 对得上就是插件的答复(头被代理剥掉了),对不上按结果未知;
-      · 其余(超时、读响应时断连、不带头的 5xx / 408 / 429、回了看不懂的东西):本机可能已经把任务交上云端 ——
+      · 其余(超时、读响应时断连、不带头的 5xx / 408 / 429、跟随跳转之后的拒绝或错误、回了看不懂的东西):本机可能已经把任务交上云端 ——
         {ok:false, outcome:"unknown", job_id, error},agent 拿 job_id 去 job_status 核实,别重交。"""
     job_id = str(uuid.uuid4())
     path = "/modal_bridge/submit"
@@ -164,14 +164,16 @@ def _submit_local(prompt: dict) -> dict:
     try:
         with _open_http(_request(path, {"prompt": prompt, "job_id": job_id}), timeout=_SUBMIT_TIMEOUT_S) as r:
             raw = r.read()
-            ours = _from_plugin(r.headers)
+            # 跳转之后的答复不是对 POST /submit 的答复,只有 job_id 对得上才认
+            ours = _from_plugin(r.headers) and not r.redirected
     except urllib.error.HTTPError as e:
         body = _http_error_body(e, path)
-        if _from_plugin(e.headers):
+        if _from_plugin(e.headers) and not e.redirected:
             return body           # 插件自己的答复(含它判出的 outcome:unknown)
         # 不带头 = 不是这版插件的答复:中间的代理 / 网关,或 ComfyUI 还没重启(跑的是旧版插件)、插件没加载
         where = "不是插件的答复:可能是中间的代理 / 网关,也可能是 ComfyUI 还没重启、跑的是旧版插件"
-        if 400 <= e.code < 500 and e.code not in (408, 429):     # 3xx 跳转说明不了什么,按未知
+        # 3xx 跳转、以及跳转之后的 4xx(原来的 POST 已经到过上一站)说明不了什么,按未知
+        if 400 <= e.code < 500 and e.code not in (408, 429) and not e.redirected:
             # 确定的拒绝(代理鉴权、请求体太大、旧插件的 400……):没被受理。正文不一定是插件的,统一成 {ok, error}
             detail = str(body.get("error") or body.get("message") or "")[:300]
             return {"ok": False, "error": f"本机 /submit 回了 HTTP {e.code}({where}),请求没被受理,"

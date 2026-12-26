@@ -24,6 +24,12 @@ DEFAULT_CONFIG = {
     "modal_endpoint_base": "https://YOUR_WORKSPACE--comfyui-bridge",
     "modal_app_name": "comfyui-bridge",
     "modal_workspace": "",                       # 用于拼 endpoint
+    # ── NAS → Modal 通信(issue #8,见 docs/COMMUNICATION_PROFILES.md)──
+    # 静态映射 {profile 名: "host:port"} 或 {profile 名: {"endpoint","username","password"}},由 NAS 管理者手写;
+    # communication_profile 是 Modal Setup 里选中的那个。空 / 未登记 = 一律不与 Modal 通信,没有直连。
+    # 只影响本机路由:不进 Runtime Fingerprint、deploy 判断和任何 cache key。
+    "communication_profiles": {},
+    "communication_profile": "",
     "modal_volume_name": "comfyui-bridge-models",  # 重部署(加 custom_node)时要
     "scaledown_window": 12,                      # 空闲多久回收容器(s);重部署时要。
     # 12s:典型用法是「跑一次、看结果、再调参」,间隔远大于窗口,留久了纯空转计费。

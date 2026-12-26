@@ -275,7 +275,8 @@ class IntegratedTest(unittest.TestCase):
                        _snapref_source=lambda _: {"mix.py": b"source"}, _result_path=lambda _: root / "result",
                        tempfile=types.SimpleNamespace(mkdtemp=make_source_dir),
                        progress_store=types.SimpleNamespace(put=types.SimpleNamespace(aio=put), get=store.get))
-            exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), env)
+            # 执行的是本仓库 integrated_service.py 里挑出来的函数(import 它需要真的 modal),没有外部输入
+            exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), env)  # noqa: S102
             job_key = env["_progress_key"](jid, dg, cid)
             identity = dict(job_id=jid, digest=dg)
             observed = []
@@ -782,6 +783,9 @@ class RecoveryTest(unittest.TestCase):
         health["runtime_id"] = runtime_identity(health)
         self.assertEqual(self.client.expected_runtime(cfg), health)
         self.assertEqual(self.client.expected_runtime(dict(cfg, gpu_tier="top")), health)
+        # The VPN selection never requires a redeploy.
+        self.assertEqual(self.client.expected_runtime(dict(
+            cfg, communication_profile="vpn-b", communication_profiles={"vpn-b": "proxy.example:8888"})), health)
         self.assertNotEqual(self.client.expected_runtime(dict(cfg, modal_volume_name="other"))["runtime_id"],
                             health["runtime_id"])
         calls = []
@@ -863,8 +867,9 @@ class RecoveryTest(unittest.TestCase):
             return object()
         sdk = types.SimpleNamespace(Function=types.SimpleNamespace(from_name=from_name),
                                     Volume=types.SimpleNamespace(from_name=volume))
-        with patch.dict(sys.modules, {"modal": sdk}):
+        with patch.object(self.client.modal_comm, "sdk", return_value=sdk) as opened:
             client = self.client.Client(cfg)
+            opened.assert_called_once_with(cfg)       # one route for the whole job
             self.assertEqual(calls, [])
             r = request()
             r["runtime_version"] = client.health["runtime_id"]
@@ -957,6 +962,34 @@ class RecoveryTest(unittest.TestCase):
         self.assertIs(execution["cold_runtime"], True)
         self.assertIs(execution["snapref_cache_hit"], False)
 
+    def test_submit_refused_before_sending_fails_at_once_and_stays_resubmittable(self):
+        test = self
+        actions = []
+        error = self.client.modal_comm.CommError
+        class FakeClient(self.client.Client):
+            def __init__(self):
+                self.cache = test.cache
+                self.cfg = {}
+                self.health = {"runtime_id": test.r["runtime_version"]}
+                self.tier = test.r["gpu_tier"]
+                self.remote_identity = test.remote
+            def call(self, action, identity=None, **kwargs):
+                actions.append(action)
+                if action == "reserve":
+                    return {"status": "prepared"}
+                raise error("proxy", "proxy is unreachable", sent=False)
+        comfy = types.ModuleType("comfy")
+        comfy.__path__ = []
+        mm = comfy.model_management = types.ModuleType("comfy.model_management")
+        mm.throw_exception_if_processing_interrupted = lambda: None
+        mm.InterruptProcessingException = type("InterruptProcessingException", (Exception,), {})
+        with patch.dict(sys.modules, {"comfy": comfy, "comfy.model_management": mm}):
+            for _ in range(2):          # the same job ID may be submitted again: nothing ran
+                with self.assertRaisesRegex(error, "proxy is unreachable"):
+                    FakeClient().generate(self.r, {})
+        self.assertEqual(actions, ["reserve", "submit"] * 2)
+        self.assertEqual(self.cache.lookup(self.jid)["status"], "prepared")
+
     def test_local_receipt_does_not_construct_modal_client(self):
         self.cache.save_result(self.jid, self.dg, self.manifest, self.blob)
         self.cache.status(self.jid, self.dg, "received")
@@ -987,6 +1020,20 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(calls, ["status", "ack"])
         self.assertEqual(got.tobytes(), self.arr.tobytes())
         self.assertEqual(self.cache.lookup(self.jid)["status"], "received")
+
+    def test_explicit_cancel_uses_the_existing_job_and_never_submits(self):
+        test = self
+        calls = []
+        class FakeClient(self.client.Client):
+            def __init__(self, cfg=None, recovery=False):
+                test.assertTrue(recovery)
+                self.remote_identity = test.remote
+            def call(self, action, identity=None, **kwargs):
+                calls.append((action, identity))
+                return {"status": "cancelled"}
+        self.assertEqual(FakeClient.cancel(self.jid, {}), {"status": "cancelled"})
+        self.assertEqual(calls, [("cancel", {"job_id": self.jid, "digest": self.dg})])
+        self.assertEqual(self.cache.lookup(self.jid)["status"], "cancelled")
 
     def test_unknown_recovery_is_observation_only(self):
         test = self

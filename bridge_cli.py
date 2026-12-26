@@ -10,7 +10,7 @@ bridge_cli.py — Modal Bridge 独立 CLI:完全脱离 ComfyUI 使用云端 GPU�
 (`configure` 子命令写入;`deploy` 成功后自动写入 endpoint + key)。
 
 自建者前置(一次性):
-    pip install modal && modal token new     # Modal 账号鉴权
+    pip install -r requirements.txt && modal token new     # Modal 账号鉴权
     python bridge_cli.py deploy --comfyui-tag v0.37.2   # 第一次必须指定;之后沿用上次的
     python bridge_cli.py upload-model /path/to/model.safetensors diffusion_models
 限制(与完整插件的差异):无 custom_node 自动同步(镜像只有内置节点,除非部署者本机同步过)、
@@ -31,7 +31,6 @@ import argparse
 import json
 import os
 import re
-import subprocess
 import sys
 from pathlib import Path
 
@@ -217,6 +216,15 @@ def cmd_configure(args):
 
 
 # ── 自建者命令(需要 modal CLI + `modal token new` 已完成)──
+def _run_modal(cfg: dict, cmd: list[str], **kw) -> int:
+    """modal CLI 由通信子进程启动,走 NAS 配置里选中的 VPN profile;走不通就报错退出,不直连。"""
+    import modal_comm
+    try:
+        return modal_comm.run_cli(cfg, cmd, **kw)
+    except modal_comm.CommError as e:
+        sys.exit(f"✗ [{e.kind}] {e}")
+
+
 def _modal_cmd(*tail: str) -> list[str]:
     return [sys.executable, "-m", "modal", *tail]
 
@@ -284,10 +292,11 @@ def _lookup_deployed_endpoint(app_name: str, modal_mod=None) -> str:
       (没装插件、没有 cli.json)对一个已部署的 app 跑 deploy,云端节点一个都不核对,镜像按本机那份
       空清单重建,云端装的节点全被删掉。"""
     if modal_mod is None:
+        import modal_comm
         try:
-            import modal as modal_mod
-        except ImportError as e:
-            raise EndpointLookupFailed(f"没装 modal SDK({e})") from e
+            modal_mod = modal_comm.sdk(modal_comm.load_nas_config())
+        except Exception as e:
+            raise EndpointLookupFailed(f"{type(e).__name__}: {e}") from e
     try:
         url = modal_mod.Function.from_name(app_name, _HEALTH_FUNCTION).get_web_url()
     except modal_mod.exception.NotFoundError:
@@ -314,6 +323,7 @@ def cmd_deploy(args):
     """无 ComfyUI 的部署:复用插件的 deploy_env / secret 链路,避开「裸 modal deploy」陷阱
     (裸跑会丢 MODAL_BRIDGE_* env → 云端 ComfyUI 落到老兜底 tag、GPU/超时全回默认)。"""
     import local_nodes
+    import modal_comm
     import modal_volume
     import node_sync
     from config import DEFAULT_CONFIG
@@ -331,6 +341,8 @@ def cmd_deploy(args):
     except PluginConfigUnreadable as e:
         sys.exit(f"✗ {e}\n  已中止:照常部署会生成一把新 bridge key 写进 Secret,插件里那把随即失效、"
                  f"所有调用方 401。修好(或确认不要后删掉)这个文件再部署。")
+    # VPN profile 属于这台 NAS,与部署哪个 app 无关;没选 = 下面任何一步都不会与 Modal 通信(issue #8)
+    comm_route = modal_comm.with_route_of({}, plugin)
     same_app = (plugin.get("modal_app_name") or "comfyui-bridge") == args.app_name
     if not same_app:
         plugin = {}   # 部署的是另一个 app,插件那套凭据不属于它,别串
@@ -400,6 +412,7 @@ def cmd_deploy(args):
                                      "volume_threshold_mb", "inline_total_mb",
                                      "disable_dynamic_vram", "enable_snapshot")
               if plugin.get(k) not in (None, "")},
+           **comm_route,
            "modal_app_name": args.app_name,
            "modal_endpoint_base": endpoint,
            "comfyui_tag": tag,
@@ -431,23 +444,23 @@ def cmd_deploy(args):
 
     # Secret 放在所有可能中止的检查之后、modal deploy 之前(契约 C16);合并更新,只写这次有值的键
     print(f"[2/3] 更新 Secret({args.app_name}-secrets,合并写入,其余键不动)…")
-    r = subprocess.run(node_sync.secret_upsert_cmd(
-                           cfg, cfg.get("hf_token", ""), cfg.get("civitai_token", ""), bridge_key,
-                           cfg.get("comfy_api_key", ""), cfg.get("aigc_studio_base_url", ""),
-                           cfg.get("aigc_bypass_secret", "")),
-                       env=env, capture_output=True, text=True)
-    if r.returncode != 0:
-        sys.exit(f"secret 写入失败:{((r.stdout or '') + (r.stderr or ''))[-500:]}\n"
-                 f"(先 `pip install modal && modal token new`)")
+    secret_out: list[str] = []
+    rc = _run_modal(cfg, node_sync.secret_upsert_cmd(
+                        cfg, cfg.get("hf_token", ""), cfg.get("civitai_token", ""), bridge_key,
+                        cfg.get("comfy_api_key", ""), cfg.get("aigc_studio_base_url", ""),
+                        cfg.get("aigc_bypass_secret", "")),
+                    env=env, on_line=secret_out.append)
+    if rc != 0:
+        sys.exit(f"secret 写入失败:{''.join(secret_out)[-500:]}\n"
+                 f"(先 `pip install -r requirements.txt && modal token new`)")
 
     print(f"[3/3] modal deploy(ComfyUI tag {cfg['comfyui_tag']},首次要构建镜像,10 分钟级)…")
-    proc = subprocess.Popen(node_sync.deploy_command(), cwd=str(_HERE / "modal_app"), env=env,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     tail_lines: list[str] = []
-    for line in proc.stdout:
+
+    def on_line(line):
         print("  " + line.rstrip(), flush=True)
         tail_lines.append(line)
-    if proc.wait() != 0:
+    if _run_modal(cfg, node_sync.deploy_command(), cwd=str(_HERE / "modal_app"), env=env, on_line=on_line) != 0:
         sys.exit("deploy 失败(日志见上)")
     # 插件的依赖预检读 <app>-meta 里这份(任何机器部署都写);不记的话它拿上次 GUI 部署的旧值比
     modal_volume.record_deployed_reqs(cfg, reqs)
@@ -481,8 +494,9 @@ def cmd_upload_model(args):
         sys.exit(f"文件不存在: {src}")
     remote = f"/models/{args.type}/{src.name}"
     print(f"{src.name} → {volume}:{remote}(modal volume put,大文件走上行带宽)")
-    r = subprocess.run(_modal_cmd("volume", "put", volume, str(src), remote))
-    sys.exit(r.returncode)
+    import modal_comm
+    sys.exit(_run_modal(modal_comm.load_nas_config(), _modal_cmd("volume", "put", volume, str(src), remote),
+                        on_line=lambda line: print(line, end="", flush=True)))
 
 
 def main():

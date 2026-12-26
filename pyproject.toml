@@ -12,7 +12,7 @@ dependencies = [
     # ⚠ 必须声明在这里(和 requirements.txt),不能等到用户点部署时再自动 pip install:
     # ComfyUI Registry 明令「Runtime package installation through subprocess calls
     # is not permitted」,依赖统一由 ComfyUI Manager 装。
-    "modal",
+    "modal[api-proxy-support]==1.6.4",
     "numpy",
     "zstandard",
     "lz4",
@@ -28,3 +28,7 @@ Repository = "https://github.com/lynclee/comfyui_modal_bridge"
 PublisherId = "lynclee"
 DisplayName = "Modal Bridge — 云端 GPU 跑图 / Cloud GPU"
 Icon = ""
+
+# modal_app/ 的文件内容参与云端 runtime 指纹(integrated_client._code_id),为一个变量名改它会触发重新部署。
+[tool.ruff.lint.per-file-ignores]
+"modal_app/generation_contract.py" = ["E741"]

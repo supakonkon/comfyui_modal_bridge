@@ -68,7 +68,7 @@ def _isolate(monkeypatch, tmp_path):
         raise RuntimeError("测试:/health 不可达")
     monkeypatch.setattr(modal_client, "list_nodes", fake_list_nodes)
 
-    async def fake_run(resp, cmd, cwd, env):
+    async def fake_run(resp, cmd, cwd, env, cfg):
         # Secret 现在走合并语义的 `node_sync.py secret-upsert`(C16),老的是 `modal secret create`
         kind = "secret" if ("secret" in cmd or "secret-upsert" in cmd) else "deploy" if "deploy" in cmd else \
             "compat" if "node_compat_check.py" in cmd else "?"
@@ -240,7 +240,7 @@ def test_check_nodes_and_list_nodes_flag_unchecked_cloud(monkeypatch):
 
 
 def _deployed_baked(rec_list):
-    async def fake_run(resp, cmd, cwd, env):
+    async def fake_run(resp, cmd, cwd, env, cfg):
         if "deploy" in cmd:
             rec_list.append(sorted(n["name"] for n in node_sync.read_baked_nodes()))
         return 0
@@ -451,9 +451,10 @@ def test_short_download_never_leaves_a_formal_file(monkeypatch, tmp_path):
 
     with pytest.raises(RuntimeError, match="incomplete"):
         asyncio.run(rt._write_results(_vol_state("job-s", 100), "job-s", "r", {}))
-    out = tmp_path / "output/r/job-s"
+    # 文件直接落在 subfolder(日期目录)里,名字由 daily_filename 生成 —— 按整个目录查,不猜名字
+    out = tmp_path / "output/r"
     assert passed == [100], "云端给的 size_bytes 没传给下载函数"
-    assert not (out / "clip.mp4").exists(), "半截文件以正式名留在 output/ 里"
+    assert out.is_dir() and list(out.iterdir()) == [], "半截文件以正式名留在 output/ 里"
     assert removed == []
 
 

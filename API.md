@@ -69,7 +69,7 @@ MCP 本地模式就是这么做的。
 
 **分清答复来自谁**:插件 `/submit` 的每个答复(成功和各种错误)都带响应头 `X-Modal-Bridge-Origin: plugin-submit`。
 调用方与 ComfyUI 之间隔着反向代理时,不带这个头的答复是代理 / 网关回的,不能按正文格式当成插件的结论:
-不带头的 5xx / 408 / 429 / 3xx 按「提交结果未知」处理(用自带的 `job_id` 去 poll);不带头的其它 4xx 说明请求没到插件,
+不带头的 5xx / 408 / 429 / 3xx 按「提交结果未知」处理(用自带的 `job_id` 去 poll);跟随跳转之后的拒绝或错误也一样(即使跳回同一个 URL);不带头的其它 4xx 说明请求没到插件,
 任务没有提交。带 `X-Modal-Bridge-Auth` 头的 403 也是插件的(没重启 ComfyUI 的旧版插件不带来源头,但配对 403 照样带它)。
 插件的前端与 MCP 本地模式都按这个分,而且都自带 `job_id`。
 不是插件判的「结果未知」(代理掐断、连接中断)时,插件多半还在 `/submit` 里重试(最长约 420s),「没落地」的确认窗口要拉到 9 分钟(前端就是这么做的),不能按 2 分钟算。
@@ -89,6 +89,16 @@ MCP 本地模式就是这么做的。
 | `not_found` | 云端查无此任务(已被回收,或 id 不对)。单次可能是跨容器读的延迟,**连续多次**(建议 5 次、间隔 ≥2s)才作数 |
 | `auth_failed` | 本机路由附加:bridge key 与云端不一致(云端 401)。终态,重新部署会刷新 key |
 | `unknown` | 本机路由附加:云端回了其它 HTTP 错误,带 `http_status`。按瞬态处理,继续 poll |
+
+**换通信模式继续观察**:poll 走任务开始时固定的通信模式(同一个 `job_id` 再次 submit 也一样)。那条路不可用、而 Modal Setup 里
+已选了另一个可用的模式时,或这个任务的模式记录损坏、读不出来时(不猜、什么都不发,`kind: "profile"`;不影响其它任务),
+502 响应带 `recovery_profile`(模式名)。确认后加 `&recovery=1&recovery_profile=<同意的名字>` 重发,才改用当前选中的模式:
+
+| 恢复请求 | 行为(poll 与 cancel 相同) |
+|---|---|
+| `recovery_profile` 与当前选择一致 | 改用这个模式。poll 确实看到任务状态后才改固定到它;cancel 不改固定 |
+| `recovery_profile` 与当前选择不一致(确认后又被改了;空值或非字符串也算) | **HTTP 409**,什么都不发、不切换。`recovery_profile` 是现在可改用的模式,按它重新确认;为 `null` 时没有可改用的,照常重试即可。别收到 409 就立刻连续重发:回到正常的 poll 间隔再问 |
+| 不带 `recovery_profile` | 视为调用方直接指定「处理请求那一刻选中的模式」,不做核对。替用户确认的客户端必须带名字 |
 
 `completed` 的完整对象作为下一步的 `modal_state` 原样传回。
 `completed` 可能带 `warnings: [str]`:工作流里有输出分支被 ComfyUI 校验剔除(比如没接线的 PreviewImage),
@@ -122,7 +132,9 @@ MCP 本地模式就是这么做的。
 
 ### POST /modal_bridge/cancel
 
-`{"job_id": "..."}` → 请求云端取消。看 `still_billing`(`ok` 恒等于 `!still_billing`):
+`{"job_id": "..."}` → 请求云端取消(标准 Queue 任务也可以),走任务开始时固定的通信模式。那条路不可用、而 Modal Setup 里已选了另一个
+可用的模式时(或模式记录读不出来时),502 响应带 `recovery_profile`(模式名);确认后加 `"recovery": true, "recovery_profile": "<同意的名字>"` 重发,才改用当前选中的模式;
+名字与当前选择不一致时回 409(`still_billing: true`),规则见上文 poll 的表。看 `still_billing`(`ok` 恒等于 `!still_billing`):
 
 | 返回 | 含义 |
 |---|---|
@@ -185,7 +197,7 @@ GET 的 `?key=` 仍兼容,但会进反代 / CDN 日志,新客户端请用请求�
 **产物**:`images[]` 每项带 `filename / node_id / key / size_bytes`,小文件带 `data_base64`,大文件带 `volume_path`
 (走 `-fetch`)。客户端用 `size_bytes` 校验下载完整性;核对不了时不要 ack,交给云端按保留期回收。
 
-**bridge_client 的错误分类**(`submit`):`SubmitUnknown`(带 `.job_id`)= 结果未知,可能已在跑,去 poll,别换 id 重交;
+**bridge_client 的错误分类**(`submit`):`SubmitUnknown`(带 `.job_id`)= 结果未知(含跟随跳转之后的 4xx 与 `{"error"}`),可能已在跑,去 poll,别换 id 重交;
 以 `401` 开头(bridge key 不对)或 `/run:` 开头(如 `/run: HTTP {status} …`)的 `BridgeError` = 确定没提交;每次尝试都失败在连接阶段(请求没发出去)也按确定没提交报。
 一旦有过一次结果不确定的尝试,之后的拒收也报 `SubmitUnknown`。`cli.json` 损坏时 `bridge_cli` 中止,不会静默当成空配置。
 

@@ -20,6 +20,24 @@
 2. 拿 **Token ID**(`ak-…`)+ **Token Secret**(`as-…`):https://modal.com/settings/tokens
 3. 记下 **workspace 名**(modal.com 个人主页 URL 那段,如 `your-workspace`)。
 
+### 通信模式:NAS → Modal 走哪条 VPN(必须配置)
+
+插件与 Modal 的**全部**通信只走选中的 Gluetun HTTP proxy,没有直连。先在插件的 `config.json` 里登记(名字随意,
+`host:port` 必须从 ComfyUI 容器里连得到):
+
+```json
+"communication_profiles": {
+  "gluetun_a": "192.0.2.10:8888",
+  "gluetun_b": {"endpoint": "gluetun-b:8888", "username": "user", "password": "..."}
+}
+```
+
+- Gluetun 侧要开 `HTTPPROXY=on`,端口只对局域网开放。
+- 然后在 **[⚙️ Modal Setup]** 顶部的「通信モード」里选一个:立即保存,从下一个任务起生效,不需要重新部署。
+- 没登记 / 没选 / proxy 连不上时,与 Modal 的一切通信都会被拒绝,不会改走别的线路。
+- `deploy.py`、`bridge_cli.py`、`sync_models.py` 用同一份配置(可用 `MODAL_BRIDGE_LOCAL_CONFIG` 指定文件),也要先选好。
+  从没打开过 Setup 时,直接在文件里写 `"communication_profile": "gluetun_a"`。
+
 ## 方式 A:GUI 部署(推荐,零终端)
 
 ComfyUI 本机上的浏览器不需要配对(0.8.40 起);经局域网 / 反代 / 容器访问时,首次配对 `local_api_capability`。
@@ -39,7 +57,7 @@ ComfyUI 本机上的浏览器不需要配对(0.8.40 起);经局域网 / 反代 /
 
 ```bash
 cd ~/Documents/ComfyUI/custom_nodes/comfyui_modal_bridge
-pip install modal
+pip install -r requirements.txt
 python deploy.py --workspace <你的workspace> --token-id ak-xxx --token-secret as-xxx
 # token 也可走环境变量 MODAL_TOKEN_ID / MODAL_TOKEN_SECRET
 ```
@@ -168,6 +186,7 @@ comfyui_modal_bridge/
 ├── config.py             config.json 读写
 ├── routes.py             本地 /modal_bridge/* 路由
 ├── modal_client.py       调 Modal 4 endpoint(私有鉴权)
+├── modal_comm/           唯一与 Modal 通信的子进程(VPN proxy 固定,见 docs/COMMUNICATION_PROFILES.md)
 ├── modal_volume.py       本地 SDK 操作 Volume(查 + 传模型)
 ├── node_sync.py          custom_node 同步规划 + 部署命令
 ├── sync_models.py        命令行:本地模型整体同步到 Volume
@@ -215,6 +234,25 @@ Push the current ComfyUI workflow to a Modal Serverless GPU (H100) with one clic
 2. Get **Token ID** (`ak-…`) + **Token Secret** (`as-…`): https://modal.com/settings/tokens
 3. Note your **workspace name** (the segment in your modal.com profile URL, e.g. `your-workspace`).
 
+### Communication mode: which VPN carries NAS → Modal traffic (required)
+
+**All** plugin traffic to Modal goes through the selected Gluetun HTTP proxy; there is no direct mode. Register the
+proxies in the plugin's `config.json` first (any names; `host:port` must be reachable from the ComfyUI container):
+
+```json
+"communication_profiles": {
+  "gluetun_a": "192.0.2.10:8888",
+  "gluetun_b": {"endpoint": "gluetun-b:8888", "username": "user", "password": "..."}
+}
+```
+
+- Gluetun needs `HTTPPROXY=on`; expose the port to the LAN only.
+- Then pick one under "Communication mode" at the top of **[⚙️ Modal Setup]**. It is saved immediately and applies from
+  the next job; no redeploy.
+- With nothing registered or selected, or an unreachable proxy, all Modal communication is refused. No other route is tried.
+- `deploy.py`, `bridge_cli.py` and `sync_models.py` use the same file (override with `MODAL_BRIDGE_LOCAL_CONFIG`). Without
+  the Setup dialog, set `"communication_profile": "gluetun_a"` in the file.
+
 ## Option A: GUI deploy (recommended, no terminal)
 
 Browsers on the ComfyUI machine itself need no pairing (since 0.8.40); over the LAN / a reverse proxy / a container,
@@ -235,7 +273,7 @@ Behind the scenes: dependencies are installed by ComfyUI Manager → create Secr
 
 ```bash
 cd ~/Documents/ComfyUI/custom_nodes/comfyui_modal_bridge
-pip install modal
+pip install -r requirements.txt
 python deploy.py --workspace <your-workspace> --token-id ak-xxx --token-secret as-xxx
 # token may also come from env MODAL_TOKEN_ID / MODAL_TOKEN_SECRET
 ```
@@ -367,6 +405,7 @@ comfyui_modal_bridge/
 ├── config.py             config.json read/write
 ├── routes.py             local /modal_bridge/* routes
 ├── modal_client.py       call the 4 Modal endpoints (private auth)
+├── modal_comm/           the only process that talks to Modal (see docs/COMMUNICATION_PROFILES.md)
 ├── modal_volume.py       local SDK over the Volume (list + upload models)
 ├── node_sync.py          custom_node sync planning + deploy commands
 ├── sync_models.py        CLI: bulk-sync local models to the Volume

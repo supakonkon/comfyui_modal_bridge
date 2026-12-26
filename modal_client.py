@@ -9,9 +9,10 @@ from typing import Optional
 import aiohttp
 
 try:                                   # 插件里是包内相对导入;CLI / 测试里是顶层模块
-    from . import health_client
+    from . import health_client, modal_comm
 except ImportError:
     import health_client
+    import modal_comm
 
 
 class SubmitUnknown(RuntimeError):
@@ -153,7 +154,15 @@ async def submit_job(
             # 连接阶段就失败了(见 docstring),请求没发出去:重试安全,不计入「结果不确定」
             last_err = e
             print(f"[modal_bridge] /run attempt {attempt+1} connect err: {e}, retrying...")
-        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        except modal_comm.CommError as e:
+            # 通信子进程(VPN proxy)的失败:它明确知道请求有没有发出去。绝不换路由重试。
+            uncertain += bool(e.sent)
+            last_err = e
+            if e.kind in e.PERMANENT:
+                break
+            print(f"[modal_bridge] /run attempt {attempt+1} {e.kind} err: {e}, retrying...")
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+            # OSError:本机读写失败也可能发生在请求发出之后。漏出去会丢掉 job_id,连同之前尝试的「结果不确定」。
             uncertain += 1
             last_err = e
             print(f"[modal_bridge] /run attempt {attempt+1} network err: {e}, retrying...")
@@ -182,7 +191,9 @@ async def health(session, cfg) -> dict:
                 raise
             last = e
             await asyncio.sleep(1.0)
-        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        except (aiohttp.ClientError, asyncio.TimeoutError, modal_comm.CommError) as e:
+            if getattr(e, "kind", None) in modal_comm.CommError.PROXY:
+                raise           # VPN / proxy 问题,与云端无关,重试没有意义
             last = e
             await asyncio.sleep(1.0)
     raise last or RuntimeError("health failed after retries")

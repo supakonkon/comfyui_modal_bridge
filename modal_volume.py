@@ -1,5 +1,5 @@
 """
-modal_volume.py — 本地直接用 Modal SDK 操作 Volume(查 + 上传),不经任何 Modal endpoint。
+modal_volume.py — 用 Modal SDK 操作 Volume(查 + 上传),不经任何 Modal endpoint;SDK 跑在通信子进程里(modal_comm)。
 
 为什么本地能直接做:跑过一次 GUI 部署后,ComfyUI 内嵌 Python 里已装 modal,且 config.json
 里有 modal token。于是本地就能 `modal.Volume.from_name(...)` 列目录 / batch_upload,
@@ -13,6 +13,11 @@ modal_volume.py — 本地直接用 Modal SDK 操作 Volume(查 + 上传),不经
 import os
 import time
 from pathlib import Path
+
+if __package__:
+    from . import modal_comm
+else:                 # deploy.py / sync_models.py / 测试以顶层模块导入
+    import modal_comm
 
 MODEL_EXTS = {".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf", ".sft", ".onnx"}
 
@@ -62,20 +67,10 @@ def file_in_progress(path: Path, settle_check: bool = True) -> bool:
 # ============================================================================
 # Modal SDK 接入
 # ============================================================================
-def apply_token(cfg: dict) -> None:
-    """把 config 里的 modal token 注入环境变量(modal SDK 据此鉴权)。"""
-    if cfg.get("modal_token_id"):
-        os.environ["MODAL_TOKEN_ID"] = cfg["modal_token_id"]
-    if cfg.get("modal_token_secret"):
-        os.environ["MODAL_TOKEN_SECRET"] = cfg["modal_token_secret"]
-
-
 def get_volume(cfg: dict):
-    """拿到 Volume 句柄(本地 SDK)。调用方负责确保已 import modal 成功。"""
-    import modal
-    apply_token(cfg)
+    """Volume 句柄。SDK 只在通信子进程里跑(token 也只进它的环境),这里拿到的是代理对象。"""
     vol_name = cfg.get("modal_volume_name", "comfyui-bridge-models")
-    return modal.Volume.from_name(vol_name, create_if_missing=True)
+    return modal_comm.sdk(cfg).Volume.from_name(vol_name, create_if_missing=True)
 
 
 def model_relpath(filename) -> str | None:
@@ -95,10 +90,8 @@ def model_relpath(filename) -> str | None:
 
 def _meta_dict(cfg: dict):
     """<app>-meta:插件在 Modal 上的小型共享元数据 —— 多机共享、SDK 直读(~100ms)、没有冷启动。"""
-    import modal
-    apply_token(cfg)
-    return modal.Dict.from_name(f"{cfg.get('modal_app_name', 'comfyui-bridge')}-meta",
-                                create_if_missing=True)
+    return modal_comm.sdk(cfg).Dict.from_name(f"{cfg.get('modal_app_name', 'comfyui-bridge')}-meta",
+                                              create_if_missing=True)
 
 
 def record_deployed_reqs(cfg: dict, reqs) -> bool:
@@ -481,8 +474,5 @@ def remove_volume_path(cfg: dict, vol_path: str) -> None:
 
 
 def modal_importable() -> bool:
-    try:
-        import modal  # noqa: F401
-        return True
-    except Exception:
-        return False
+    """SDK 和它的 proxy extra 都装了。只查找、不 import:本进程不加载 modal。"""
+    return modal_comm.available()

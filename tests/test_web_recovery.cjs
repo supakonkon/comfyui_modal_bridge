@@ -313,3 +313,43 @@ test("取消没赶上、任务其实失败了:显示失败原因,不弹「可能
   assert.equal(t.saved().length, 0, "任务已结束,恢复记录该清");
   assert.equal(t.observed.finishes.at(-1), "✗ Failed", t.observed.finishes);
 });
+
+test("job 固定的 VPN 不可用:只有用户同意才改用当前通信模式,且只问一次、从不重新提交", async () => {
+  for (const agree of [true, false]) {
+    const t = setup();
+    const urls = [];
+    let asked = 0;
+    t.sandbox.confirm = () => { asked++; return agree; };
+    t.sandbox.bridgeFetch = async (url) => {
+      urls.push(url);
+      if (url.includes("&recovery=1")) return {ok: true, json: async () => ({status: "running"})};
+      return {ok: false, status: 502, json: async () => ({error: "proxy down", kind: "proxy", recovery_profile: "vpn-b"})};
+    };
+    const first = await t.sandbox.probeJobStatus("job");
+    const second = await t.sandbox.probeJobStatus("job");
+    assert.equal(asked, 1);
+    assert.equal(first.status, agree ? "running" : undefined);
+    assert.equal(second.transient, true);
+    assert.equal(urls.filter((u) => u.includes("recovery=1")).length, agree ? 1 : 0);
+    assert(urls.every((u) => u.includes("/poll?")));
+  }
+});
+
+test("取消送不到固定的 VPN:只有用户同意才带 recovery 用当前通信模式再取消", async () => {
+  for (const agree of [true, false]) {
+    const t = setup();
+    const bodies = [];
+    t.sandbox.confirm = () => agree;
+    t.sandbox.bridgeFetch = async (url, opts) => {
+      assert(url.endsWith("/cancel"));
+      const body = JSON.parse(opts.body);
+      bodies.push(body);
+      return body.recovery
+        ? {ok: true, status: 200, json: async () => ({ok: true, still_billing: false, id: "job", status: "cancelled"})}
+        : {ok: false, status: 502, json: async () => ({ok: false, still_billing: true, error: "down", recovery_profile: "vpn-b"})};
+    };
+    await t.sandbox.requestCancel("job", t.context(), null);
+    assert.deepEqual(bodies, agree ? [{job_id: "job"}, {job_id: "job", recovery: true, recovery_profile: "vpn-b"}] : [{job_id: "job"}]);
+    assert.equal(t.observed.alerts, agree ? 0 : 1);
+  }
+});

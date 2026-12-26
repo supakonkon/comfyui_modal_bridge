@@ -41,7 +41,7 @@ def main():
     cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
 
     if not modal_volume.modal_importable():
-        print("✗ 本机 Python 没装 modal。先 `pip install modal`,或用跑过部署的那个 Python 解释器")
+        print("✗ 本机 Python 没装 modal。先 `pip install -r requirements.txt`,或用跑过部署的那个 Python 解释器")
         sys.exit(1)
     if not MODELS.exists():
         print(f"✗ 找不到本地 models 目录: {MODELS}")

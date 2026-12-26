@@ -1,6 +1,6 @@
 # Integrated runtime migration
 
-The validated headless probe is the basis for the fixed generation runtime. The legacy RunModal toolbar button is retired; use the normal ComfyUI Queue with Modal Generate. Modal Setup, legacy backend compatibility and pending-job recovery remain. Opening the canvas no longer triggers unconditional legacy health/version calls; setup and execution still validate on demand. The branch registers Modal Generate / Modal LoRA / Modal Model Choice / Modal Recover Result and includes the authenticated integrated CPU/GPU functions in the existing deployment. This is source integration, not proof of a deployed runtime.
+The validated headless probe is the basis for the fixed generation runtime. The legacy RunModal toolbar button is retired; use the normal ComfyUI Queue with Modal Generate. Modal Setup, legacy backend compatibility and pending-job recovery remain. Opening the canvas no longer triggers unconditional legacy health/version calls; setup and execution still validate on demand. The branch registers Modal Generate / Modal Video I2V / Modal LoRA / Modal Model Choice / Modal Recover Result / Modal Recover Video and includes the authenticated integrated CPU/GPU functions in the existing deployment. This is source integration, not proof of a deployed runtime.
 
 The former NAS Compose 0.48.2b contained startup reconciliation of routes.py, web/modal_bridge.js, node_sync.py, config.py and modal_volume.py. It rejects unknown source fingerprints and versions other than 0.8.60. The branch carries the reviewed English logs/UI, single-run seed randomization, legacy SaveImage preview registration/verification, JST completion-date folders and legacy seed/timestamp filenames, and Danbooru history preparation/accepted-job recording in tracked source. Do not remove the existing guard until the replacement source and Compose are deployed together. Preserve all mounts, CPU dependencies, UID/GID and VPN routing. Do not publish the user's Compose or workflow exports.
 
@@ -102,3 +102,58 @@ must be 0 or equal to Batch Size. An incompatible SnapRef factory or unknown
 CFG layout is an explicit error. Actual GPU memory and speed must be validated
 on the installed runtime. Install the corresponding Danbooru companion revision
 and redeploy from Modal Setup if the worker runtime version changed.
+
+## Video jobs (Issue #7)
+
+**Modal Video I2V** generates a video from one picture: LoadImage -> Modal Video I2V -> SaveVideo,
+with the standard Queue. Wan 2.2 I2V-A14B and MiniMax H3 are included. The Node:
+
+- `video_model` lists every registered Adapter/Profile. ComfyUI's own DynamicCombo shows the fields
+  of the selected one only and saves them as `video_model.<field>`. Fields, defaults and limits come
+  from the Adapter's settings; a new registration needs no change in the Node or in JavaScript.
+- `prompt` and `seed` are the same inputs for every model and keep their value and connection when
+  the model changes. An Adapter receives them by having settings with these names, which therefore
+  must have this meaning. All other fields belong to one choice, even under an equal name.
+- While a workflow is open, ComfyUI remembers the values of the choices you switch away from. A
+  saved workflow contains the selected choice only.
+- An optional file shows `none`. A default file missing on the NAS remains selectable, because it
+  may already be on the Modal Volume; otherwise the job is refused before a GPU starts.
+- The GPU is the one selected in Modal Setup. `settings` is the same receipt as for images.
+
+The parts:
+
+- `modal_app/video_contract.py`: request version 2 (common job fields, task / adapter /
+  profile / schema, and the Adapter's own typed settings). Image requests remain version 1,
+  with the same wire form and digest. `request_digest` is the common entry for both.
+- `modal_app/video_registry.py`: Task, Profile, the Adapter protocol, resolution and GPU
+  eligibility. The same check runs on the NAS, at `reserve`, at `submit` before
+  `begin_spawn`, and in the worker. A refusal carries one code (`request`, `runtime`,
+  `unregistered`, `schema`, `settings`, `inputs`, `gpu`, `models`) and starts no GPU.
+- `modal_app/video_adapters.py`: the bundled Adapters and the only list of runtime sources.
+  A module named in `ADAPTER_MODULES` is registered, bundled and fingerprinted together.
+- `modal_app/video_runtime.py`: what an Adapter's `generate()` receives, and the manifest
+  measured from the finished file (size, frame rate, frame count, sound).
+
+- `modal_app/video_wan22_i2v.py`: Wan 2.2 I2V-A14B. The profile `standard` has the values of the
+  official ComfyUI workflow, at 832x480; `lightx2v-4steps` is that workflow's optional 4-step LoRA
+  setting. Both run on H200 only and have not been run on a real GPU yet.
+- `modal_app/video_minimax_h3.py`: MiniMax H3, first frame to video with stereo sound (FL2VA). One
+  sampling pass, always 24 fps, `17k+5` frames, width and height in steps of 32. The profile
+  `standard` has the values of the official ComfyUI workflow (1344x768, 124 frames, 20 steps);
+  `turbo-8steps` is that workflow's optional Turbo LoRA. As in the official node, the picture is
+  stretched to width x height, so choose its aspect ratio. The files are those of
+  [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3); check the model's license
+  before commercial use. H200 only and not run on a real GPU yet.
+
+A fixed GPU tier that is not eligible is an error, never replaced. Auto uses the Adapter's own
+GPU order; the image rule (L4 / A10) does not apply to videos.
+
+The result stays a file. The NAS downloads it to a private `.part`, checks size and SHA-256,
+publishes it under `integrated/videos/` next to the local receipt database, and only then
+acknowledges it. A damaged download remains recoverable from the same job. Received videos are
+removed after 30 days like image tensors; the receipt stays. Modal Recover Result handles
+images only and refuses a video job before contacting Modal.
+
+**Modal Recover Video** receives the video of an existing job: enter the job ID from the NAS log,
+connect `video` to SaveVideo and use the standard Queue. It returns the same `video` and `settings`
+as Modal Video I2V, never starts a GPU job, and refuses an image job before contacting Modal.

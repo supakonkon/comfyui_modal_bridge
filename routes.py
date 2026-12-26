@@ -1621,7 +1621,7 @@ def _setup_routes():
         prompt = body.get("prompt")
         if not isinstance(prompt, dict):
             return web.json_response({"error": "prompt (object) required"}, status=400)
-        if any(isinstance(n, dict) and n.get("class_type") in {"ModalGenerate", "ModalLoRA", "ModalModelChoice", "ModalRecover"} for n in prompt.values()):
+        if any(isinstance(n, dict) and n.get("class_type") in {"ModalGenerate", "ModalLoRA", "ModalModelChoice", "ModalRecover", "ModalVideoI2V", "ModalRecoverVideo"} for n in prompt.values()):
             return web.json_response({"error": "Integrated Modal nodes must run via standard Queue, not RunModal"}, status=400)
         _stamp_output_seeds(prompt)
         # 契约 D2(2026-10-05 深度 review 第二轮):调用方可以自带 job_id(幂等键)。MCP 本地模式靠它在

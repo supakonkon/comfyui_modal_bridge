@@ -79,7 +79,7 @@ GitHub ActionsはCPU/offline検証で、NASへのSSH更新、Cloud Deploy、有�
 | Cloud ComfyUI tag、GPU Tierへのカード割当、timeout、scaledown、dynamic VRAM等のDeploy時設定変更 | 必要 |
 | クラウドで実行されるcustom nodeのGit SHA/Registry version、クラウド依存変更 | 必要。Node manifestも適宜同期 |
 
-判断根拠はバージョンバッジだけではない。現行 integrated_client.py は generation_contract、tensor_codec、integrated_control、gpu_runtime、integrated_service のソースからcode_idを算出し、app名、Cloud ComfyUI tag、GPUマッピング、model/transfer Volume、dynamic VRAM、scaledown、timeoutと合わせてruntime_idを照合する。これは現行Integrated Runtimeの照合対象であり、クラウド依存の全変更を検出する汎用Git差分判定ではない。image/依存/manifestなどの変更も内容に基づいて判定する。新しいクラウド実行ソース・必要な構成を追加するときはFingerprintと配備対象に漏れなく含める。
+判断根拠はバージョンバッジだけではない。現行 integrated_client.py は modal_app/video_adapters.py の SOURCES（generation_contract、tensor_codec、integrated_control、gpu_runtime、integrated_service、video_contract、video_registry、video_adapters、video_runtime と ADAPTER_MODULES の各Adapter）からcode_idを算出し、app名、Cloud ComfyUI tag、GPUマッピング、model/transfer Volume、dynamic VRAM、scaledown、timeoutと合わせてruntime_idを照合する。これは現行Integrated Runtimeの照合対象であり、クラウド依存の全変更を検出する汎用Git差分判定ではない。image/依存/manifestなどの変更も内容に基づいて判定する。新しいクラウド実行ソース・必要な構成を追加するときはFingerprintと配備対象に漏れなく含める。
 
 ### GUIでの操作
 

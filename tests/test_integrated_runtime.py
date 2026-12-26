@@ -1265,7 +1265,7 @@ class VideoJobTest(unittest.TestCase):
 
     def test_registered_adapter_is_offered_and_receives_typed_settings(self):
         offered = {c["adapter"]: c for c in self.nas.REGISTRY.candidates("i2v")}
-        self.assertEqual(set(offered), {"light", "unselected"})
+        self.assertLessEqual({"light", "unselected"}, set(offered))
         self.assertEqual(offered["light"]["defaults"]["prompt"], "default")
         self.generate()
         [(job, picture)] = self.adapter.jobs
@@ -1415,6 +1415,76 @@ class VideoJobTest(unittest.TestCase):
                 self.assertEqual(settings["request"], json.loads(stored))
         self.assertEqual(self.cloud_status(jid), "received")
         self.assertEqual(self.spawned, [])
+
+
+class WanAdapterTest(unittest.TestCase):
+    def test_low_continues_from_high_without_new_noise_and_its_result_is_decoded(self):
+        """The real Adapter, Registry and Context. Substituted: torch and ComfyUI's own functions."""
+        from video_adapters import REGISTRY
+        from video_runtime import Context
+        passes, seeds, decoded = [], [], []
+
+        def module(name, **content):
+            result = types.ModuleType(name)
+            result.__dict__.update(content)
+            return result
+
+        def prepare_noise(latent, seed):
+            seeds.append(seed)
+            return np.full_like(latent, 5)
+
+        def sample(model, noise, steps, cfg, sampler, scheduler, positive, negative, latent, **options):
+            output = latent + noise + 1         # differs from every other latent of the job
+            passes.append(types.SimpleNamespace(model=model, noise=noise, latent=latent, output=output, **options))
+            return output
+
+        def decode_latent(vae, latent):
+            decoded.append(latent["samples"])
+            return ("images",)
+
+        def node(**methods):
+            return lambda: types.SimpleNamespace(**methods)
+        nodes = types.SimpleNamespace(
+            UNETLoader=node(load_unet=lambda name, dtype: (name,)),
+            CLIPLoader=node(load_clip=lambda name, kind: ("clip",)),
+            VAELoader=node(load_vae=lambda name: ("vae",)),
+            CLIPTextEncode=node(encode=lambda clip, text: (text,)),
+            VAEDecode=node(decode=decode_latent))
+        comfy = module(
+            "comfy",
+            sample=module("comfy.sample", fix_empty_latent_channels=lambda model, latent: latent,
+                          prepare_noise=prepare_noise, prepare_empty_noise=np.zeros_like, sample=sample),
+            samplers=module("comfy.samplers", KSampler=types.SimpleNamespace(
+                SAMPLERS=["euler"], SCHEDULERS=["simple"])),
+            utils=module("comfy.utils", PROGRESS_BAR_ENABLED=False))
+        start = {"samples": np.zeros((1, 16, 2, 2, 2), dtype=np.float32)}
+        modules = [
+            comfy, comfy.sample, comfy.samplers, comfy.utils,
+            module("torch", from_numpy=lambda array: array,
+                   cuda=types.SimpleNamespace(synchronize=lambda: None)),
+            module("comfy_extras"),
+            module("comfy_extras.nodes_model_advanced", ModelSamplingSD3=node(patch=lambda model, shift: (model,))),
+            module("comfy_extras.nodes_wan", WanImageToVideo=types.SimpleNamespace(
+                execute=lambda positive, negative, *args, **kwargs: types.SimpleNamespace(
+                    result=(positive, negative, start)))),
+            module("comfy_api"), module("comfy_api.latest", InputImpl=MagicMock(), Types=MagicMock())]
+        picture = encode(np.zeros((1, 16, 16, 3), dtype=np.float32), "BHWC", "raw")
+        job = REGISTRY.resolve(REGISTRY.new_request(
+            "c"*64, "i2v", "wan2.2-i2v-a14b", "standard",
+            {"seed": 7, "steps": 5, "boundary_step": 2, "high_model": "high", "low_model": "low"},
+            {"start_image": picture[0]["asset"]}))
+        with patch.dict(sys.modules, {m.__name__: m for m in modules}), tempfile.TemporaryDirectory() as workdir:
+            job.adapter.load().generate(job, Context(job, nodes, workdir, lambda asset_id: picture))
+
+        high, low = passes
+        self.assertEqual([(p.model, p.start_step, p.last_step) for p in passes], [("high", 0, 2), ("low", 2, 5)])
+        self.assertEqual((high.disable_noise, high.force_full_denoise), (False, False))
+        self.assertEqual((low.disable_noise, low.force_full_denoise), (True, True))
+        self.assertEqual(seeds, [7])
+        self.assertFalse(low.noise.any())
+        np.testing.assert_array_equal(low.latent, high.output)
+        [final] = decoded
+        np.testing.assert_array_equal(final, low.output)
 
 
 if __name__ == "__main__":

@@ -103,9 +103,9 @@ CFG layout is an explicit error. Actual GPU memory and speed must be validated
 on the installed runtime. Install the corresponding Danbooru companion revision
 and redeploy from Modal Setup if the worker runtime version changed.
 
-## Video jobs (Issue #7, foundation only)
+## Video jobs (Issue #7, no Node yet)
 
-No video model or Node is included yet. The shared part is in place:
+Wan 2.2 I2V-A14B is included; the Node and MiniMax H3 are not. The parts:
 
 - `modal_app/video_contract.py`: request version 2 (common job fields, task / adapter /
   profile / schema, and the Adapter's own typed settings). Image requests remain version 1,
@@ -118,6 +118,10 @@ No video model or Node is included yet. The shared part is in place:
   A module named in `ADAPTER_MODULES` is registered, bundled and fingerprinted together.
 - `modal_app/video_runtime.py`: what an Adapter's `generate()` receives, and the manifest
   measured from the finished file (size, frame rate, frame count, sound).
+
+- `modal_app/video_wan22_i2v.py`: Wan 2.2 I2V-A14B. The profile `standard` has the values of the
+  official ComfyUI workflow, at 832x480; `lightx2v-4steps` is that workflow's optional 4-step LoRA
+  setting. Both run on H200 only and have not been run on a real GPU yet.
 
 A fixed GPU tier that is not eligible is an error, never replaced. Auto uses the Adapter's own
 GPU order; the image rule (L4 / A10) does not apply to videos.

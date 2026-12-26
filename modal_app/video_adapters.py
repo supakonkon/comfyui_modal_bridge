@@ -10,7 +10,7 @@ try:
 except ImportError:
     from video_registry import Registry, Task
 
-ADAPTER_MODULES: tuple[str, ...] = ()
+ADAPTER_MODULES: tuple[str, ...] = ("video_wan22_i2v",)
 SOURCES = ("generation_contract", "tensor_codec", "integrated_control", "gpu_runtime", "integrated_service",
            "video_contract", "video_registry", "video_adapters", "video_runtime", *ADAPTER_MODULES)
 

@@ -1,6 +1,6 @@
 # Integrated runtime migration
 
-The validated headless probe is the basis for the fixed generation runtime. The legacy RunModal toolbar button is retired; use the normal ComfyUI Queue with Modal Generate. Modal Setup, legacy backend compatibility and pending-job recovery remain. Opening the canvas no longer triggers unconditional legacy health/version calls; setup and execution still validate on demand. The branch registers Modal Generate / Modal LoRA / Modal Model Choice / Modal Recover Result and includes the authenticated integrated CPU/GPU functions in the existing deployment. This is source integration, not proof of a deployed runtime.
+The validated headless probe is the basis for the fixed generation runtime. The legacy RunModal toolbar button is retired; use the normal ComfyUI Queue with Modal Generate. Modal Setup, legacy backend compatibility and pending-job recovery remain. Opening the canvas no longer triggers unconditional legacy health/version calls; setup and execution still validate on demand. The branch registers Modal Generate / Modal Video I2V / Modal LoRA / Modal Model Choice / Modal Recover Result and includes the authenticated integrated CPU/GPU functions in the existing deployment. This is source integration, not proof of a deployed runtime.
 
 The former NAS Compose 0.48.2b contained startup reconciliation of routes.py, web/modal_bridge.js, node_sync.py, config.py and modal_volume.py. It rejects unknown source fingerprints and versions other than 0.8.60. The branch carries the reviewed English logs/UI, single-run seed randomization, legacy SaveImage preview registration/verification, JST completion-date folders and legacy seed/timestamp filenames, and Danbooru history preparation/accepted-job recording in tracked source. Do not remove the existing guard until the replacement source and Compose are deployed together. Preserve all mounts, CPU dependencies, UID/GID and VPN routing. Do not publish the user's Compose or workflow exports.
 
@@ -103,9 +103,24 @@ CFG layout is an explicit error. Actual GPU memory and speed must be validated
 on the installed runtime. Install the corresponding Danbooru companion revision
 and redeploy from Modal Setup if the worker runtime version changed.
 
-## Video jobs (Issue #7, no Node yet)
+## Video jobs (Issue #7)
 
-Wan 2.2 I2V-A14B is included; the Node and MiniMax H3 are not. The parts:
+**Modal Video I2V** generates a video from one picture: LoadImage -> Modal Video I2V -> SaveVideo,
+with the standard Queue. Wan 2.2 I2V-A14B is included; MiniMax H3 is not. The Node:
+
+- `video_model` lists every registered Adapter/Profile. ComfyUI's own DynamicCombo shows the fields
+  of the selected one only and saves them as `video_model.<field>`. Fields, defaults and limits come
+  from the Adapter's settings; a new registration needs no change in the Node or in JavaScript.
+- `prompt` and `seed` are the same inputs for every model and keep their value and connection when
+  the model changes. An Adapter receives them by having settings with these names, which therefore
+  must have this meaning. All other fields belong to one choice, even under an equal name.
+- While a workflow is open, ComfyUI remembers the values of the choices you switch away from. A
+  saved workflow contains the selected choice only.
+- An optional file shows `none`. A default file missing on the NAS remains selectable, because it
+  may already be on the Modal Volume; otherwise the job is refused before a GPU starts.
+- The GPU is the one selected in Modal Setup. `settings` is the same receipt as for images.
+
+The parts:
 
 - `modal_app/video_contract.py`: request version 2 (common job fields, task / adapter /
   profile / schema, and the Adapter's own typed settings). Image requests remain version 1,

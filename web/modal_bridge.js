@@ -2552,8 +2552,8 @@ async function queueOnModal() {
   const hasApiNodes = workflowHasApiNodes();
   const randomSeedFields = mbCaptureRandomSeedFields(app.rootGraph || app.graph);
   const p = await app.graphToPrompt();
-  if (Object.values(p.output || {}).some(n => n?.class_type === "ModalGenerate" || n?.class_type === "ModalLoRA" || n?.class_type === "ModalModelChoice" || n?.class_type === "ModalRecover")) {
-    notify("Modal Generate uses the standard Queue button, not RunModal.", "error");
+  if (Object.values(p.output || {}).some(n => n?.class_type === "ModalGenerate" || n?.class_type === "ModalLoRA" || n?.class_type === "ModalModelChoice" || n?.class_type === "ModalRecover" || n?.class_type === "ModalVideoI2V")) {
+    notify("Modal Generate and Modal Video I2V use the standard Queue button, not RunModal.", "error");
     return;
   }
   const outputNodeIds = findOutputNodes(p.output);

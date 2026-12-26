@@ -39,6 +39,29 @@ def _dropdown(kind, fallback="none"):
     return folder_paths.get_filename_list(kind) or [fallback]
 
 
+def queue_job(node_id, name):
+    """Job ID of the current execution, and its callback for ComfyUI's native progress bar."""
+    ctx = get_executing_context()
+    if ctx is None or not ctx.prompt_id:
+        raise RuntimeError(name + " requires the standard ComfyUI Queue")
+    identity = str(ctx.prompt_id) + ":" + node_id
+    if ctx.list_index:      # a node that ComfyUI runs once per list element: one job each
+        identity += ":" + str(ctx.list_index)
+    # Same native ProgressBar hook as ComfyUI's own sampling callback.
+    # No custom UI events, phase percentages, DOM patches or preview data.
+    bar = comfy.utils.ProgressBar(1, node_id=node_id)
+    last_value = None
+
+    def progress(stage, detail=None):
+        nonlocal last_value
+        value = queue_progress(last_value, stage, detail)
+        if value != last_value:
+            bar.update_absolute(*value)
+            last_value = value
+
+    return hashlib.sha256(identity.encode()).hexdigest(), progress
+
+
 class ModalLoRA:
     @classmethod
     def INPUT_TYPES(cls):
@@ -305,22 +328,8 @@ class ModalGenerate:
 
     def generate(self, unique_id, dynprompt, execution_list, **kwargs):
         started_at = time.monotonic()
-        ctx = get_executing_context()
-        if ctx is None or not ctx.prompt_id:
-            raise RuntimeError("Modal Generate requires the standard ComfyUI Queue")
         node_id = str(_one(unique_id, "unique_id"))
-        job_id = hashlib.sha256((str(ctx.prompt_id) + ":" + node_id).encode()).hexdigest()
-        # Same native ProgressBar hook as ComfyUI's own sampling callback.
-        # No custom UI events, phase percentages, DOM patches or preview data.
-        bar = comfy.utils.ProgressBar(1, node_id=node_id)
-        last_value = None
-
-        def progress(stage, detail=None):
-            nonlocal last_value
-            value = queue_progress(last_value, stage, detail)
-            if value != last_value:
-                bar.update_absolute(*value)
-                last_value = value
+        job_id, progress = queue_job(node_id, "Modal Generate")
 
         def val(name):
             return _one(kwargs[name], name)

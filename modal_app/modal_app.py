@@ -1337,7 +1337,7 @@ def run_endpoint(payload: dict):
     workflow = payload.get("workflow")
     if not workflow:
         return {"error": "Missing 'workflow' in payload"}
-    if isinstance(workflow, dict) and any(isinstance(n, dict) and n.get("class_type") in {"ModalGenerate", "ModalLoRA", "ModalRecover"} for n in workflow.values()):
+    if isinstance(workflow, dict) and any(isinstance(n, dict) and n.get("class_type") in {"ModalGenerate", "ModalLoRA", "ModalRecover", "ModalVideoI2V", "ModalRecoverVideo"} for n in workflow.values()):
         return {"error": "Integrated Modal nodes must run via standard Queue, not RunModal"}
     input_images = payload.get("images")
     # 路由:工作流无本地模型节点(纯 API / 轻节点)= 不需要 GPU → CPU worker(账单≈0);否则 GPU worker。

@@ -1,6 +1,6 @@
-"""Standard ComfyUI Queue entry point for remote image-to-video generation.
+"""Standard ComfyUI Queue entry points for remote image-to-video generation and its recovery.
 
-The Node knows no model. Its choices, their fields and defaults come from the Registry; ComfyUI's own
+The generation Node knows no model. Its choices, their fields and defaults come from the Registry; ComfyUI's own
 DynamicCombo shows the fields of the selected choice only and stores them as "video_model.<field>".
 """
 from __future__ import annotations
@@ -99,3 +99,24 @@ class ModalVideoI2V(io.ComfyNode):
         result = client.generate(request, encoded, progress=progress, started_at=started_at,
                                  refresh_ids=refresh_ids)
         return io.NodeOutput(result.open(), client.cache.settings(job_id))
+
+
+class ModalRecoverVideo(io.ComfyNode):
+    """Receive the video of an existing job via Queue. Never starts a GPU job."""
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="ModalRecoverVideo", display_name="Modal Recover Video", category="Modal Bridge",
+            description="Receive the video of an existing Modal job. Never starts a GPU job.",
+            inputs=[io.String.Input("job_id", default="")],
+            outputs=[io.Video.Output("video"), io.String.Output("settings")])
+
+    @classmethod
+    def fingerprint_inputs(cls, **kwargs):
+        return float("nan")
+
+    @classmethod
+    def execute(cls, job_id):
+        jid = job_id.strip()
+        result = Client.recover(jid, output="VIDEO")
+        return io.NodeOutput(result.open(), Client.result_settings(jid))

@@ -24,11 +24,12 @@ except ModuleNotFoundError as exc:
 else:
     from .integrated_node import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
     from .output_save import ModalSaveImage
-    from .video_node import ModalVideoI2V
+    from .video_node import ModalRecoverVideo, ModalVideoI2V
     NODE_CLASS_MAPPINGS = {**NODE_CLASS_MAPPINGS, "ModalSaveImage": ModalSaveImage,
-                           "ModalVideoI2V": ModalVideoI2V}
+                           "ModalVideoI2V": ModalVideoI2V, "ModalRecoverVideo": ModalRecoverVideo}
     NODE_DISPLAY_NAME_MAPPINGS = {**NODE_DISPLAY_NAME_MAPPINGS, "ModalSaveImage": "Modal Save Image",
-                                  "ModalVideoI2V": "Modal Video I2V"}
+                                  "ModalVideoI2V": "Modal Video I2V",
+                                  "ModalRecoverVideo": "Modal Recover Video"}
     from .style_prompt import register_style_prompt_handler
     register_style_prompt_handler()
 

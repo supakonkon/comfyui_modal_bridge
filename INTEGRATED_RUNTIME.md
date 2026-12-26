@@ -1,6 +1,6 @@
 # Integrated runtime migration
 
-The validated headless probe is the basis for the fixed generation runtime. The legacy RunModal toolbar button is retired; use the normal ComfyUI Queue with Modal Generate. Modal Setup, legacy backend compatibility and pending-job recovery remain. Opening the canvas no longer triggers unconditional legacy health/version calls; setup and execution still validate on demand. The branch registers Modal Generate / Modal Video I2V / Modal LoRA / Modal Model Choice / Modal Recover Result and includes the authenticated integrated CPU/GPU functions in the existing deployment. This is source integration, not proof of a deployed runtime.
+The validated headless probe is the basis for the fixed generation runtime. The legacy RunModal toolbar button is retired; use the normal ComfyUI Queue with Modal Generate. Modal Setup, legacy backend compatibility and pending-job recovery remain. Opening the canvas no longer triggers unconditional legacy health/version calls; setup and execution still validate on demand. The branch registers Modal Generate / Modal Video I2V / Modal LoRA / Modal Model Choice / Modal Recover Result / Modal Recover Video and includes the authenticated integrated CPU/GPU functions in the existing deployment. This is source integration, not proof of a deployed runtime.
 
 The former NAS Compose 0.48.2b contained startup reconciliation of routes.py, web/modal_bridge.js, node_sync.py, config.py and modal_volume.py. It rejects unknown source fingerprints and versions other than 0.8.60. The branch carries the reviewed English logs/UI, single-run seed randomization, legacy SaveImage preview registration/verification, JST completion-date folders and legacy seed/timestamp filenames, and Danbooru history preparation/accepted-job recording in tracked source. Do not remove the existing guard until the replacement source and Compose are deployed together. Preserve all mounts, CPU dependencies, UID/GID and VPN routing. Do not publish the user's Compose or workflow exports.
 
@@ -146,3 +146,7 @@ publishes it under `integrated/videos/` next to the local receipt database, and 
 acknowledges it. A damaged download remains recoverable from the same job. Received videos are
 removed after 30 days like image tensors; the receipt stays. Modal Recover Result handles
 images only and refuses a video job before contacting Modal.
+
+**Modal Recover Video** receives the video of an existing job: enter the job ID from the NAS log,
+connect `video` to SaveVideo and use the standard Queue. It returns the same `video` and `settings`
+as Modal Video I2V, never starts a GPU job, and refuses an image job before contacting Modal.
